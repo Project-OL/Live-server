@@ -14,6 +14,7 @@ import { sendLuckyGiftService } from './serviceLuckyGift.js';
 import { giftImageFields } from '../../utils/giftImage.js';
 import { checkCoinsFrozenFast } from '../../utils/coinRestriction.js';
 import { getOrCreateSessionAlias } from './serviceMessage.js';
+import { queryTopFans, queryFanStanding, queryViewerSpend } from './fansRanking.js';
 
 import {
     cleanOldHlsSegmentsService,
@@ -1957,28 +1958,11 @@ export const getFansRankingService = async ({ hostId, period = "today", currentU
         startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
     }
 
-    // Query top 50 gifters directly from GiftTransaction (Real-time DB query)
-    const topGifters = await prisma.giftTransaction.groupBy({
-        by: ['senderUserId'],
-        where: {
-            receiverUserId: hostId,
-            createdAt: {
-                gte: startDate
-            }
-        },
-        _sum: {
-            coinCost: true,
-            pointsAwarded: true
-        },
-        orderBy: {
-            _sum: {
-                coinCost: 'desc'
-            }
-        },
-        take: 50
-    });
+    // Top 50 visible fans by coins actually spent (combo quantity included, Mystery VIPs left out
+    // before the limit). `coins` = coins spent; `hostPoints` = what the host earned from them.
+    const topFans = await queryTopFans(prisma, { hostId, since: startDate, limit: 50 });
 
-    const userIds = topGifters.map(g => g.senderUserId);
+    const userIds = topFans.map(g => g.userId);
 
     const [users, walletLevels] = await Promise.all([
         userIds.length > 0 ? prisma.user.findMany({
@@ -2013,80 +1997,35 @@ export const getFansRankingService = async ({ hostId, period = "today", currentU
     const userMap = new Map(users.map(u => [u.id, u]));
     const walletLevelMap = new Map(walletLevels.map(w => [w.userId, w.currentLevel]));
 
-    const visibleGifters = topGifters.filter(g => {
-        const u = userMap.get(g.senderUserId);
-        const isMystery = Boolean(u?.privacyMysteryRank && u?.vipSubscriptionActive);
-        return !isMystery;
-    });
-
-    const rankings = visibleGifters.map((g, index) => {
-        const u = userMap.get(g.senderUserId);
-        const wealthLv = walletLevelMap.get(g.senderUserId) ?? u?.userLevel?.wealthLevel ?? 1;
+    const rankings = topFans.map((g, index) => {
+        const u = userMap.get(g.userId);
+        const wealthLv = walletLevelMap.get(g.userId) ?? u?.userLevel?.wealthLevel ?? 1;
         const fullName = [u?.firstName, u?.lastName].filter(Boolean).join(" ").trim();
         const name = fullName || u?.username || 'User';
-        const coins60Percent = Number(g._sum.pointsAwarded ?? Math.floor((g._sum.coinCost || 0) * 0.60));
 
         return {
             rank: index + 1,
-            userId: g.senderUserId,
+            userId: g.userId,
             name: name,
             username: u ? u.username : 'User',
             avatarUrl: u ? u.avatarUrl : null,
-            coins: coins60Percent,
+            coins: g.spent,
+            hostPoints: g.points,
             wealthLevel: wealthLv,
             isMystery: false
         };
     });
 
-    // Compute myRank for current logged-in user
-    let myRankObj = { rank: null, coins: 0 };
+    // myRank for the logged-in viewer, same ordering as the list.
+    let myRankObj = { rank: null, coins: 0, hostPoints: 0 };
     if (currentUserId) {
-        const foundIndex = rankings.findIndex(r => r.userId === currentUserId);
-        if (foundIndex !== -1) {
-            myRankObj = {
-                rank: rankings[foundIndex].rank,
-                coins: rankings[foundIndex].coins
-            };
+        const found = rankings.find(r => r.userId === currentUserId);
+        if (found) {
+            myRankObj = { rank: found.rank, coins: found.coins, hostPoints: found.hostPoints };
         } else {
-            const myAgg = await prisma.giftTransaction.aggregate({
-                _sum: {
-                    coinCost: true,
-                    pointsAwarded: true
-                },
-                where: {
-                    receiverUserId: hostId,
-                    senderUserId: currentUserId,
-                    createdAt: {
-                        gte: startDate
-                    }
-                }
-            });
-            const myTotalCoinCost = Number(myAgg._sum.coinCost || 0);
-            const myCoins = Number(myAgg._sum.pointsAwarded ?? Math.floor(myTotalCoinCost * 0.60));
-            if (myCoins > 0) {
-                const higherGifters = await prisma.giftTransaction.groupBy({
-                    by: ['senderUserId'],
-                    where: {
-                        receiverUserId: hostId,
-                        createdAt: {
-                            gte: startDate
-                        }
-                    },
-                    _sum: {
-                        coinCost: true
-                    },
-                    having: {
-                        coinCost: {
-                            _sum: {
-                                gt: myTotalCoinCost
-                            }
-                        }
-                    }
-                });
-                myRankObj = {
-                    rank: higherGifters.length + 1,
-                    coins: myCoins
-                };
+            const me = await queryFanStanding(prisma, { hostId, since: startDate, userId: currentUserId });
+            if (me && me.spent > 0) {
+                myRankObj = { rank: me.rank, coins: me.spent, hostPoints: me.points };
             }
         }
     }
@@ -2184,17 +2123,8 @@ const buildViewerCards = async ({ hostUserId, streamId, viewerIds }) => {
     const now = new Date();
 
     const [giftAgg, activeGuardians, dbUsers, walletLevels, adminIds] = await Promise.all([
-        prisma.giftTransaction.groupBy({
-            by: ['senderUserId'],
-            where: {
-                receiverUserId: hostUserId,
-                senderUserId: { in: viewerIds },
-                createdAt: { gte: sevenDaysAgo }
-            },
-            _sum: {
-                coinCost: true
-            }
-        }),
+        // Coins spent (combo quantity included), same rule as the fans ranking.
+        queryViewerSpend(prisma, { hostId: hostUserId, viewerIds, since: sevenDaysAgo }),
         prisma.guardian.findMany({
             where: {
                 guardianUserId: { in: viewerIds },
@@ -2240,7 +2170,7 @@ const buildViewerCards = async ({ hostUserId, streamId, viewerIds }) => {
         streamId ? getStreamAdminsService({ streamId }) : Promise.resolve([])
     ]);
 
-    const giftMap = new Map(giftAgg.map(g => [g.senderUserId, Number(g._sum.coinCost || 0)]));
+    const giftMap = giftAgg;
     const guardianSet = new Set(activeGuardians.map(g => g.guardianUserId));
     const walletLevelMap = new Map(walletLevels.map(w => [w.userId, w.currentLevel]));
     const adminSet = new Set(adminIds || []);
