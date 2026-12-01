@@ -1958,8 +1958,9 @@ export const getFansRankingService = async ({ hostId, period = "today", currentU
         startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
     }
 
-    // Top 50 visible fans by coins actually spent (combo quantity included, Mystery VIPs left out
-    // before the limit). `coins` = coins spent; `hostPoints` = what the host earned from them.
+    // Top 50 visible fans by host points received (Mystery VIPs left out before the limit).
+    // `coins` carries the HOST POINTS: it is the only number the shipped app shows (with a star),
+    // so the app needs no change. `hostPoints` = the same value, `coinsSpent` = coins the fan spent.
     const topFans = await queryTopFans(prisma, { hostId, since: startDate, limit: 50 });
 
     const userIds = topFans.map(g => g.userId);
@@ -2009,23 +2010,24 @@ export const getFansRankingService = async ({ hostId, period = "today", currentU
             name: name,
             username: u ? u.username : 'User',
             avatarUrl: u ? u.avatarUrl : null,
-            coins: g.spent,
+            coins: g.points,
             hostPoints: g.points,
+            coinsSpent: g.spent,
             wealthLevel: wealthLv,
             isMystery: false
         };
     });
 
     // myRank for the logged-in viewer, same ordering as the list.
-    let myRankObj = { rank: null, coins: 0, hostPoints: 0 };
+    let myRankObj = { rank: null, coins: 0, hostPoints: 0, coinsSpent: 0 };
     if (currentUserId) {
         const found = rankings.find(r => r.userId === currentUserId);
         if (found) {
-            myRankObj = { rank: found.rank, coins: found.coins, hostPoints: found.hostPoints };
+            myRankObj = { rank: found.rank, coins: found.coins, hostPoints: found.hostPoints, coinsSpent: found.coinsSpent };
         } else {
             const me = await queryFanStanding(prisma, { hostId, since: startDate, userId: currentUserId });
-            if (me && me.spent > 0) {
-                myRankObj = { rank: me.rank, coins: me.spent, hostPoints: me.points };
+            if (me && (me.points > 0 || me.spent > 0)) {
+                myRankObj = { rank: me.rank, coins: me.points, hostPoints: me.points, coinsSpent: me.spent };
             }
         }
     }
@@ -2061,8 +2063,11 @@ export const bumpViewerCardsEpoch = async (streamId) => {
 
 const sortViewers = (viewers) =>
     viewers.sort((a, b) => {
-        // Tier 1: 7-Day Top Gifters Coins (Highest first)
-        if (a.coins7d !== b.coins7d) return b.coins7d - a.coins7d;
+        // Tier 1: 7-day host points from this viewer (highest first), same rule as the fans
+        // ranking. `?? 0`: cards cached before this field existed live at most 60 s.
+        const pa = a.points7d ?? 0;
+        const pb = b.points7d ?? 0;
+        if (pa !== pb) return pb - pa;
         // Tier 2: Host Guardian Status (Guardians first)
         if (a.isGuardian !== b.isGuardian) return b.isGuardian ? 1 : -1;
         // Tier 3: VIP Subscribed Status (VIPs first)
@@ -2123,7 +2128,7 @@ const buildViewerCards = async ({ hostUserId, streamId, viewerIds }) => {
     const now = new Date();
 
     const [giftAgg, activeGuardians, dbUsers, walletLevels, adminIds] = await Promise.all([
-        // Coins spent (combo quantity included), same rule as the fans ranking.
+        // Coins spent (combo quantity included) + host points received, per viewer.
         queryViewerSpend(prisma, { hostId: hostUserId, viewerIds, since: sevenDaysAgo }),
         prisma.guardian.findMany({
             where: {
@@ -2178,7 +2183,9 @@ const buildViewerCards = async ({ hostUserId, streamId, viewerIds }) => {
     const visibleDbUsers = dbUsers.filter(u => !(u.privacyMysteryLive && u.vipSubscriptionActive));
 
     const viewers = visibleDbUsers.map(u => {
-        const coins7d = giftMap.get(u.id) || 0;
+        const given = giftMap.get(u.id);
+        const coins7d = given?.spent || 0;
+        const points7d = given?.points || 0;
         const isGuardian = guardianSet.has(u.id);
         const isVip = !!u.vipSubscriptionActive;
         const wealthLevel = walletLevelMap.get(u.id) ?? (u.userLevel?.wealthLevel || 1);
@@ -2211,6 +2218,7 @@ const buildViewerCards = async ({ hostUserId, streamId, viewerIds }) => {
             isGuardian,
             isVip,
             coins7d,
+            points7d,
             wealthLevel,
             livestreamLevel
         };
