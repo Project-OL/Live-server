@@ -38,7 +38,10 @@ const fanTotalsCte = (hostId, since) => Prisma.sql`
 const toRow = (r) => ({ userId: r.user_id, spent: Number(r.spent ?? 0), points: Number(r.points ?? 0) });
 
 /**
- * Top fans of a host, ordered by coins spent (then host points, then user id so ties are stable).
+ * Top fans of a host, ordered by the points the host received from them (2026-12-01): each gift
+ * row's stored `points_awarded`, i.e. the host's share of that spend at send time (60% for normal,
+ * direct and video-call gifts, 4% for lucky gifts, per host_revenue_share_config). Ties break on
+ * coins spent, then user id so the order is stable.
  * Mystery-rank VIPs are dropped before the limit, so the list holds `limit` visible fans.
  */
 export async function queryTopFans(db, { hostId, since, limit = 50 }) {
@@ -46,7 +49,7 @@ export async function queryTopFans(db, { hostId, since, limit = 50 }) {
         WITH ${fanTotalsCte(hostId, since)}
         SELECT user_id::text AS user_id, spent, points
         FROM visible
-        ORDER BY spent DESC, points DESC, user_id ASC
+        ORDER BY points DESC, spent DESC, user_id ASC
         LIMIT ${limit}`;
     return rows.map(toRow);
 }
@@ -63,27 +66,32 @@ export async function queryFanStanding(db, { hostId, since, userId }) {
         SELECT me.spent, me.points,
                (SELECT count(*) FROM visible v
                 WHERE v.user_id <> ${userId}::uuid
-                  AND (v.spent > me.spent
-                       OR (v.spent = me.spent AND v.points > me.points)
-                       OR (v.spent = me.spent AND v.points = me.points AND v.user_id < ${userId}::uuid))
+                  AND (v.points > me.points
+                       OR (v.points = me.points AND v.spent > me.spent)
+                       OR (v.points = me.points AND v.spent = me.spent AND v.user_id < ${userId}::uuid))
                )::bigint AS ahead
         FROM me`;
     if (!row) return null;
     return { rank: Number(row.ahead) + 1, spent: Number(row.spent ?? 0), points: Number(row.points ?? 0) };
 }
 
-/** Coins each of `viewerIds` spent on gifts to `hostId` since `since`: Map(userId -> coins). */
+/**
+ * What each of `viewerIds` gave `hostId` since `since`:
+ * Map(userId -> { spent: coins spent, points: host points received }).
+ */
 export async function queryViewerSpend(db, { hostId, viewerIds, since }) {
     // A non-uuid id (guest / bad input) would fail the whole ::uuid[] cast; it can't have gifts anyway.
     const ids = (viewerIds || []).filter((id) => typeof id === 'string' && UUID_RE.test(id));
     if (!ids.length || !UUID_RE.test(String(hostId))) return new Map();
     viewerIds = ids;
     const rows = await db.$queryRaw`
-        SELECT gt.sender_user_id::text AS user_id, SUM(${giftSpendSql('gt')})::bigint AS spent
+        SELECT gt.sender_user_id::text AS user_id,
+               SUM(${giftSpendSql('gt')})::bigint AS spent,
+               SUM(gt.points_awarded)::bigint AS points
         FROM gift_transactions gt
         WHERE gt.receiver_user_id = ${hostId}::uuid
           AND gt.sender_user_id = ANY(${viewerIds}::uuid[])
           AND gt.created_at >= ${since}
         GROUP BY gt.sender_user_id`;
-    return new Map(rows.map((r) => [r.user_id, Number(r.spent ?? 0)]));
+    return new Map(rows.map((r) => [r.user_id, { spent: Number(r.spent ?? 0), points: Number(r.points ?? 0) }]));
 }
