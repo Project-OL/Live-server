@@ -476,6 +476,9 @@ model UserSettings {
   effectLuckyGift       Boolean  @default(true) @map("effect_lucky_gift")
   effectEntry           Boolean  @default(true) @map("effect_entry")
   effectGlobal          Boolean  @default(true) @map("effect_global")
+  /// Owned by ol-node-rest (migration 20261202120000_notification_push_prefs); mirrored, not read here.
+  messagePushEnabled    Boolean  @default(true) @map("message_push_enabled")
+  liveOpenAlert         Boolean  @default(true) @map("live_open_alert")
   createdAt             DateTime @default(now()) @map("created_at")
   updatedAt             DateTime @updatedAt @map("updated_at")
   user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -813,7 +816,7 @@ model BroadcastReminder {
   userId    String   @map("user_id") @db.Uuid
   creatorId String   @map("creator_id") @db.Uuid
   remindAt  DateTime? @map("remind_at")
-  notifyOnLive Boolean  @default(true) @map("notify_on_live")
+  notifyOnLive Boolean  @default(false) @map("notify_on_live")
   isSent    Boolean  @default(false) @map("is_sent")
   createdAt DateTime @default(now()) @map("created_at")
   creator   User     @relation("ReminderCreator", fields: [creatorId], references: [id])
