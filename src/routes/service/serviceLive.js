@@ -8,6 +8,7 @@ import { isUserRestrictedFast } from './serviceAdmin.js';
 import { LevelType } from '@prisma/client';
 import { callLedger, toLocalError } from '../../services/ledgerClient.js';
 import { publishLiveStatus } from '../../services/liveHostStatus.service.js';
+import { notifyStreamStarted } from '../../services/liveOpenAlert.service.js';
 import { moderateImage, uploadFlaggedFrameToS3 } from '../../modules/videoCall/aws.service.js';
 import { broadcastToStream } from './socket-live-service.js';
 import { sendLuckyGiftService } from './serviceLuckyGift.js';
@@ -216,6 +217,9 @@ export const fastGoLiveStreamService = async ({
     }
 
     publishLiveStatus(userId, true, streamId); // LIVE-60
+    // Live room opening alerts: ol-node-rest pushes "X is live now" to followers ~30 s later
+    // if the host is still on this stream. Not awaited; never throws.
+    notifyStreamStarted(userId, streamId);
 
     return {
         stream: createdStream,
