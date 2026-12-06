@@ -895,10 +895,19 @@ export const getStreamAdminsService = async ({ streamId, hostUserId = null }) =>
     return Array.from(adminSet);
 };
 
+/** @returns {Promise<{ removedFromSheet: boolean }>} */
 export const kickUserService = async ({ streamId, targetUserId, hostUserId = null }) => {
     await redisClient.set(`stream:kicked:${streamId}:${targetUserId}`, "1", { EX: 600 });
     await redisClient.sRem(`stream:active:${streamId}`, targetUserId);
     await redisClient.sRem(`stream:admins:${streamId}`, targetUserId);
+    // A kicked speaker kept their mic seat: forceLeaveRoom drops socket.data.streamId, so the
+    // disconnect cleanup never freed it either. Free it here (and any pending invite).
+    const [removed] = await redisClient
+        .multi()
+        .hDel(`stream:sheet:${streamId}`, targetUserId)
+        .del(`stream:sheet_invite:${streamId}:${targetUserId}`)
+        .exec();
+    return { removedFromSheet: Number(removed) > 0 };
 };
 
 export const isUserKickedService = async ({ streamId, userId }) => {
