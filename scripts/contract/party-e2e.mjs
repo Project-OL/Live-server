@@ -97,10 +97,15 @@ const check = (name, cond, extra = "") => {
 };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const http = async (method, url, { token, body } = {}) => {
+/** The e2e is a party-capable client (release gate, partyClient.js) unless `oldApp` is set. */
+const http = async (method, url, { token, body, oldApp = false } = {}) => {
     const res = await fetch(url, {
         method,
-        headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        headers: {
+            "content-type": "application/json",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+            ...(oldApp ? { "x-app-version": "1.0.0+19" } : { "x-client-features": "party" }),
+        },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(20000),
     });
@@ -129,7 +134,7 @@ const login = async (publicId) => {
 /** Socket with an event log; `next(event, pred)` waits for a matching event. */
 const connect = (u) =>
     new Promise((resolve, reject) => {
-        const s = io(LIVE, { transports: ["websocket"], auth: { token: u.token, userId: u.userId }, query: { userId: u.userId }, reconnection: false });
+        const s = io(LIVE, { transports: ["websocket"], auth: { token: u.token, userId: u.userId }, query: { userId: u.userId, features: "party" }, reconnection: false });
         s.log = [];
         s.waiters = [];
         s.onAny((event, data) => {
@@ -182,6 +187,8 @@ const run = async () => {
         check("default list hides party rooms", lv.status === 200 && !(lv.json?.data || []).some((s) => s.streamId === sid));
 
         // ---- join ----
+        const jold = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: V.token, body: {}, oldApp: true });
+        check("app build without a party screen gets 426 APP_UPDATE_REQUIRED", jold.status === 426 && jold.json?.code === "APP_UPDATE_REQUIRED" && Boolean(jold.json?.message), `${jold.status} ${JSON.stringify(jold.json)?.slice(0, 160)}`);
         const jv = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: V.token, body: {} });
         check("viewer join 200 webrtc", jv.status === 200 && jv.json.mode === "webrtc", `${jv.status} ${jv.json?.message || ""}`);
         check("viewer token is hidden listener", isListener(grants(jv.json.token)), JSON.stringify(grants(jv.json.token)));
