@@ -13,7 +13,10 @@ const setup = ({ females = ["f1", "f2", "f3"], failWrites = 0, femThrows = false
     let n = 0;
     let fails = failWrites;
     const segments = [];
+    const notes = [];
     const acc = createPartyAccrual({
+        notify: async (uid, p) => { notes.push({ uid, ...p }); },
+        dailySeconds: async (uid) => segments.filter((s) => s.userId === uid).reduce((a, s) => a + s.seconds, 0),
         redis,
         now: () => now,
         uuid: () => `acc-${++n}`,
@@ -25,7 +28,7 @@ const setup = ({ females = ["f1", "f2", "f3"], failWrites = 0, femThrows = false
             return true;
         },
     });
-    return { redis, acc, segments, advance: (ms) => { now += ms; }, setNow: (t) => { now = t; }, get now() { return now; } };
+    return { redis, acc, segments, notes, advance: (ms) => { now += ms; }, setNow: (t) => { now = t; }, get now() { return now; } };
 };
 
 /** State with users seated: { seatNumber: userId }, optional per-seat flags. */
@@ -145,6 +148,19 @@ test("LiveKit unavailable: nothing opens or grows, open intervals are kept", asy
     t.advance(15_000);
     await t.acc.tick(SID, state, null);
     assert.deepEqual(await t.redis.hGetAll(accrualKey(SID)), before);
+});
+
+test("party_seat_time: counting users get written + open seconds; a close sends counting:false", async () => {
+    const t = setup();
+    await t.acc.tick(SID, room({ 2: "f1", 3: "male" }), lk({ f1: false, male: false }));
+    t.advance(30_000);
+    await t.acc.tick(SID, room({ 2: "f1" }), lk({ f1: false }));
+    const last = t.notes.filter((n) => n.uid === "f1").at(-1);
+    assert.deepEqual(last, { uid: "f1", streamId: SID, counting: true, secondsToday: 30 });
+    assert.equal(t.notes.some((n) => n.uid === "male"), false, "non-counting users get nothing");
+    t.advance(5_000);
+    await t.acc.onSeatEffects(SID, room({}), [{ type: "UNSEATED", userId: "f1", seat: 2, reason: "LEFT" }]);
+    assert.deepEqual(t.notes.at(-1), { uid: "f1", streamId: SID, counting: false, secondsToday: 35 });
 });
 
 test("female check failure credits nothing", async () => {

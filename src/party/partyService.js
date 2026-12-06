@@ -322,6 +322,12 @@ export const createPartyService = (overrides = {}) => {
             return Boolean(sid && (await d.redis.exists(`party:state:${sid}`)));
         },
 
+        /** User ids on a seat right now (host included); null when the room has no party state. */
+        async seatedUsers(sid) {
+            const state = await d.store.snapshot(sid);
+            return state ? state.seats.filter(Boolean).map((s) => s.userId) : null;
+        },
+
         /** Snapshot for REST (room detail, join). Staff also get the request queue. */
         async roomView(sid, viewerId) {
             const state = await d.store.snapshot(sid);

@@ -26,7 +26,8 @@ import { roomPublicId } from './roomPublicId.js';
 import { recordSheetInvite, clearSheetInvite, resolveSheetInviteAccept } from './sheetInvite.js';
 import { attachPartySocket } from '../../party/partySocket.js';
 import { startPartyReconciler } from '../../party/partyReconciler.js';
-import { partyService, GRACE_TIMER as PARTY_GRACE_TIMER, MUTE_TIMER as PARTY_MUTE_TIMER } from '../../party/partyService.js';
+import { partyAudience } from '../../party/partyAudience.js';
+import { partyService, partyEnabled, GRACE_TIMER as PARTY_GRACE_TIMER, MUTE_TIMER as PARTY_MUTE_TIMER } from '../../party/partyService.js';
 import { client as redisClient } from '../../config/redis.js';
 import { isUserRestrictedFast } from './serviceAdmin.js';
 import { clearHostReturnTimeout } from '../../modules/videoCall/service.js';
@@ -175,6 +176,7 @@ export const setupLiveSockets = (io) => {
     startTrafficSnapshot(io);
     startActiveStreamReconciler();
     startPartyReconciler();
+    if (partyEnabled()) partyAudience.start();
     io.on("connection", (socket) => {
         // F02: the verified id, never the client's claim when a valid token exists.
         const userId = socketUserId(socket);
@@ -337,6 +339,19 @@ export const setupLiveSockets = (io) => {
                         } catch (err) {
                             console.error("[EntryRide] Failed to fetch active entry ride:", err);
                         }
+                        // Party rooms (unlimited listeners): one batched party_audience per room
+                        // every 2 s instead of a per-listener user_joined + "X joined" chat line.
+                        if (socket.data.partyStreamId === String(streamId)) {
+                            await partyAudience.noteJoin(String(streamId), {
+                                userId,
+                                publicId: socket.data.publicId || null,
+                                name,
+                                username,
+                                ride,
+                                wealthLevel: socket.data.wealthLevel ?? 1
+                            }).catch((err) => console.error("[Party] audience note failed:", err.message));
+                            return;
+                        }
                         // Broadcast user_joined to notify all clients to sync
                         broadcastToStream(streamId, "user_joined", {
                             userId,
@@ -376,7 +391,9 @@ export const setupLiveSockets = (io) => {
                 delete socket.data.streamId;
             }
             console.log(`[Socket] User ${userId || 'unknown'} left stream room: ${streamId}`);
+            const partySid = socket.data?.partyStreamId;
             await party.onLeave(streamId);
+            if (partySid) partyAudience.noteChange(partySid).catch(() => { });
             if (userId) {
                 try {
                     await removeUserFromSheetService({ streamId, userId });
@@ -400,8 +417,10 @@ export const setupLiveSockets = (io) => {
             // sets and the stream as they are; clients reconnect and re-join. This is
             // what an abrupt pm2 restart always did (no disconnect handlers ran).
             // Party presence only lowers its socket count then (seats stay; see partySocket.js).
+            const partySid = socket.data?.partyStreamId;
             await party.onDisconnect(isShuttingDown());
             if (isShuttingDown()) return;
+            if (partySid) partyAudience.noteChange(partySid).catch(() => { });
 
             console.log(`[Socket] User ${userId || 'unknown'} disconnected`);
             if (socket.data && socket.data.streamId && socket.data.userId) {

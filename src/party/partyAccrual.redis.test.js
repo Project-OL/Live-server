@@ -22,6 +22,8 @@ test("real Redis: open → verify → racing closes write one segment, pointer c
     const acc = createPartyAccrual({
         redis, now: () => now, log: { warn() {}, error() {} },
         isVerifiedFemale: async () => true,
+        notify: async () => { },
+        dailySeconds: async () => 0,
         writeSegment: async (s) => { segs.push(s); return true; },
     });
     const state = createPartyState({ hostId: "h", now });
