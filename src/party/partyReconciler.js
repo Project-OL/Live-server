@@ -1,0 +1,88 @@
+import { client as redisClient } from '../config/redis.js';
+import prisma from '../config/prisma.js';
+import { partyService as defaultService, PARTY_LIVE_SET, PARTY_ROOM_TYPE } from './partyService.js';
+import { partyStateKey } from './partyStore.js';
+
+/**
+ * Leader-only repair loop for party rooms (every PARTY_RECONCILE_MS, default 15 s):
+ *   1. every live party (DB) → partyService.reconcile: LiveKit permissions match the seats,
+ *      vanished speakers go away (grace), returning ones come back.
+ *   2. a live party whose seat state is gone (Redis flush/failover) is re-created with the host.
+ *   3. seat state whose stream is no longer live (admin stop, a crash between the DB end and the
+ *      cleanup) is removed. Rooms younger than ORPHAN_MIN_AGE_MS are left alone: go-live writes
+ *      the seat state a moment before the DB row.
+ */
+export const PARTY_RECONCILE_MS = Number(process.env.PARTY_RECONCILE_MS || 15_000);
+export const ORPHAN_MIN_AGE_MS = 60_000;
+const CONCURRENCY = 4;
+
+const inBatches = async (items, n, fn) => {
+    for (let i = 0; i < items.length; i += n) {
+        await Promise.allSettled(items.slice(i, i + n).map(fn));
+    }
+};
+
+export const reconcileParties = async ({
+    service = defaultService,
+    redis = redisClient,
+    liveParties = async () =>
+        prisma.liveStream.findMany({ where: { isLive: true, roomType: PARTY_ROOM_TYPE }, select: { streamId: true, userId: true } }),
+    now = () => Date.now(),
+    log = console,
+} = {}) => {
+    const rows = await liveParties();
+    const live = new Map(rows.filter((r) => r.streamId).map((r) => [r.streamId, r.userId]));
+    const out = { reconciled: 0, recreated: 0, orphans: 0, fixed: 0 };
+
+    await inBatches([...live], CONCURRENCY, async ([sid, hostId]) => {
+        if (!(await service.isParty(sid))) {
+            log.warn?.(`[Party] live party ${sid} had no seat state; re-created with the host only`);
+            if (await service.startParty(sid, hostId)) out.recreated++;
+            return;
+        }
+        const r = await service.reconcile(sid);
+        out.reconciled++;
+        out.fixed += r?.fixed || 0;
+    });
+
+    const indexed = await redis.sMembers(PARTY_LIVE_SET);
+    await inBatches(indexed.filter((sid) => !live.has(sid)), CONCURRENCY, async (sid) => {
+        const raw = await redis.get(partyStateKey(sid));
+        let since = 0;
+        try {
+            since = raw ? JSON.parse(raw).seats?.[0]?.since || 0 : 0;
+        } catch { /* corrupt: remove */ }
+        if (raw && now() - since < ORPHAN_MIN_AGE_MS) return;
+        await service.endParty(sid);
+        out.orphans++;
+    });
+    return out;
+};
+
+let timer = null;
+
+export const startPartyReconciler = () => {
+    if (timer) return;
+    let running = false;
+    timer = setInterval(async () => {
+        if (running || !redisClient.isOpen) return;
+        running = true;
+        try {
+            const { runAsLeader } = await import('../services/cluster.service.js');
+            const r = await runAsLeader('party-reconcile', () => reconcileParties());
+            if (r && (r.fixed || r.recreated || r.orphans)) {
+                console.log(`[Party] reconcile: ${JSON.stringify(r)}`);
+            }
+        } catch (err) {
+            console.error('[Party] reconcile failed:', err.message);
+        } finally {
+            running = false;
+        }
+    }, PARTY_RECONCILE_MS);
+    timer.unref?.();
+};
+
+export const stopPartyReconciler = () => {
+    if (timer) clearInterval(timer);
+    timer = null;
+};

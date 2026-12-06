@@ -56,6 +56,7 @@ import { withLuckyEmitOnce } from '../../modules/luckyGift/emitDedupe.js';
 import { withSheetPublicIds } from '../service/roomPublicId.js';
 import { viewerPlayback } from '../service/liveHlsMode.js';
 import { livekitRoomService } from '../service/livekitPresence.js';
+import { partyService, PARTY_ROOM_TYPE } from '../../party/partyService.js';
 import { withGiftThumbnail } from '../../utils/giftImage.js';
 import { getActiveGiftCatalogPage, GIFT_CATALOG_PAGE_SIZE } from '../../services/giftCatalog.service.js';
 import { isUserRestrictedFast } from '../service/serviceAdmin.js';
@@ -168,13 +169,16 @@ const fastGoLiveStream = async (req, res) => {
             userId: req.userId,
             title: value.title,
             heading: value.heading,
-            isCameraOn: req.body.isCameraOn
+            isCameraOn: req.body.isCameraOn,
+            roomType: value.roomType || 'VIDEO'
         });
 
         return res.status(201).json({
             success: true,
             data: result.stream,
-            token: result.token
+            token: result.token,
+            // Party rooms only: seats + the host's view (additive; absent for video lives).
+            ...(result.party ? { party: result.party } : {})
         });
     } catch (error) {
         recordLiveFailure({
@@ -202,6 +206,7 @@ const ABANDON_WINDOW_MS = 30_000;
  * MANUAL_USER_END. Record them as GOLIVE_ABANDONED with what LiveKit saw and how the socket closed.
  */
 const recordAbandonedGoLive = async (stream, req) => {
+    if (stream.roomType === PARTY_ROOM_TYPE) return; // audio-only: "no video" is normal
     const startedAt = new Date(stream.startedAt || stream.createdAt).getTime();
     const endedAt = new Date(stream.endedAt || Date.now()).getTime();
     const ageMs = endedAt - startedAt;
@@ -296,10 +301,12 @@ const joinLiveStream = async (req, res) => {
         }
 
         const { username, isStealth } = userPrivacy;
+        const isParty = stream.roomType === PARTY_ROOM_TYPE;
 
         // Batch Step 2: Parallel execution for Token, Redis Join, Active Viewers, Host Profile & Permissions
         const [token, _, viewerIds, host, micPermissionRequired, chatPermissionMode] = await Promise.all([
-            generateStreamViewerToken(stream.streamId, req.userId),
+            // Party: the role comes from the seats (listener / speaker / host), never from the app.
+            isParty ? partyService.token(stream.streamId, req.userId) : generateStreamViewerToken(stream.streamId, req.userId),
             joinStreamService({ streamId: stream.streamId, userId: req.userId }),
             syncAndGetActiveViewerIds(stream.streamId),
             getHostProfileService({ hostUserId: stream.userId }),
@@ -320,13 +327,16 @@ const joinLiveStream = async (req, res) => {
         const finalViewerCount = viewers.length;
         const cdnDomain = process.env.CDN_DOMAIN;
 
-        // HLS for 51+ only with LIVE_HLS_SWITCH=on (the shipped app can't play it; see liveHlsMode.js)
-        const { mode, hlsUrl, prewarm } = viewerPlayback({
-            viewerCount: finalViewerCount,
-            isHost: req.userId === stream.userId,
-            streamId: stream.streamId,
-            cdnDomain
-        });
+        // HLS for 51+ only with LIVE_HLS_SWITCH=on (the shipped app can't play it; see liveHlsMode.js).
+        // Party rooms are audio over WebRTC for everyone (listeners are hidden, so no HLS needed).
+        const { mode, hlsUrl, prewarm } = isParty
+            ? { mode: 'webrtc', hlsUrl: null, prewarm: false }
+            : viewerPlayback({
+                viewerCount: finalViewerCount,
+                isHost: req.userId === stream.userId,
+                streamId: stream.streamId,
+                cdnDomain
+            });
 
         // 🟢 Pre-trigger Egress when 47th Viewer joins so HLS segments are 100% pre-generated for 51st Viewer
         if (prewarm && redisClient.isOpen) {
@@ -364,7 +374,8 @@ const joinLiveStream = async (req, res) => {
             viewers,
             host,
             micPermissionRequired,
-            chatPermissionMode
+            chatPermissionMode,
+            ...(isParty ? { party: await partyService.roomView(stream.streamId, req.userId).catch(() => null) } : {})
         });
     } catch (error) {
         joinFailed(400, 'JOIN_ERROR', error.message);
@@ -450,7 +461,8 @@ const getLiveStreams = async (req, res) => {
             userLat,
             userLng,
             minKm,
-            maxKm
+            maxKm,
+            roomType: req.query.roomType || 'VIDEO'
         });
         if (!streams || streams.length === 0) {
             return res.json({
@@ -599,6 +611,9 @@ const getLiveStream = async (req, res) => {
 
         if (req.userId === stream.userId) {
             responseData.roomPassword = password || "";
+        }
+        if (stream.roomType === PARTY_ROOM_TYPE) {
+            responseData.party = await partyService.roomView(stream.streamId, req.userId).catch(() => null);
         }
 
         return res.json(responseData);
@@ -834,6 +849,11 @@ const kickUser = async (req, res) => {
                 console.warn(`[Kick] LiveKit removeParticipant failed for ${targetUserId} in ${stream.streamId}: ${err.message}`);
             }
         });
+        if (stream.roomType === PARTY_ROOM_TYPE) {
+            // Party: seat, request and invite go; everyone gets the new seat snapshot.
+            await partyService.onKicked(stream.streamId, targetUserId).catch((err) =>
+                console.warn(`[Kick] party seat cleanup failed for ${targetUserId} in ${stream.streamId}: ${err.message}`));
+        }
 
         const kickerUser = await prisma.user.findUnique({
             where: { id: req.userId },
@@ -1319,6 +1339,12 @@ const verifyStreamFrame = async (req, res) => {
             return res.status(400).json({ success: false, message: "Missing base64Image." });
         }
 
+        // Party rooms are audio-only: there is no video frame to moderate.
+        const stream = await getLiveStreamService({ id }).catch(() => null);
+        if (stream?.roomType === PARTY_ROOM_TYPE) {
+            return res.status(200).json({ success: true, data: { skipped: true, reason: 'AUDIO_ROOM' } });
+        }
+
         const result = await verifyStreamFrameService({ id, base64Image });
 
         return res.status(200).json({
@@ -1620,8 +1646,11 @@ const getRejoinToken = async (req, res) => {
             isKicked: (streamId, userId) => isUserKickedService({ streamId, userId }),
             hasJoined: async (streamId, userId) =>
                 redisClient.isOpen ? !!(await redisClient.sIsMember(`stream:history:${streamId}`, userId)) : false,
-            hostToken: generateStreamHostToken,
-            viewerToken: generateStreamViewerToken,
+            // Party rooms: the token carries the current seat role (speaker / listener).
+            hostToken: async (room, userId) =>
+                (await partyService.isParty(room)) ? partyService.token(room, userId) : generateStreamHostToken(room, userId),
+            viewerToken: async (room, userId) =>
+                (await partyService.isParty(room)) ? partyService.token(room, userId) : generateStreamViewerToken(room, userId),
         });
         if (!result.ok) {
             return res.status(result.status).json({ success: false, code: result.code, message: result.message });
