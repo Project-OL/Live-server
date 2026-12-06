@@ -29,6 +29,8 @@ export const PARTY_SEAT_GRACE_MS = Number(process.env.PARTY_SEAT_GRACE_MS || 30_
 
 export const GRACE_TIMER = 'party_seat_grace';
 export const MUTE_TIMER = 'party_host_mute';
+/** ol-node-rest admin seat actions (adminParty.service.ts ZADDs these as due deadlines). */
+export const ADMIN_TIMER = 'party_admin';
 export const connsKey = (sid) => `party:conns:${sid}`;
 /** HASH userId -> consecutive reconcile passes a seated user was missing from LiveKit. */
 export const lkMissKey = (sid) => `party:lk_miss:${sid}`;
@@ -391,6 +393,26 @@ export const createPartyService = (overrides = {}) => {
         async onMuteTimer(key) {
             const i = key.lastIndexOf(':');
             return runSystemAction(key.slice(0, i), { type: 'HOST_MUTE_EXPIRE', targetId: key.slice(i + 1) });
+        },
+
+        /**
+         * Admin panel seat action, queued by ol-node-rest as a due `party_admin` deadline (the shared
+         * durable-timer ZSET), so it runs through the same rules, CAS and LiveKit effects as staff
+         * actions. Payload { streamId, targetUserId, action: REMOVE | MUTE | UNMUTE, adminId }.
+         */
+        async onAdminAction(key, payload) {
+            const sid = payload?.streamId;
+            const targetId = payload?.targetUserId;
+            if (!sid || !targetId) return null;
+            const action = payload.action === 'REMOVE'
+                ? { type: 'REMOVE', targetId }
+                : payload.action === 'MUTE' || payload.action === 'UNMUTE'
+                    ? { type: 'HOST_MUTE', targetId, muted: payload.action === 'MUTE' }
+                    : null;
+            if (!action) return null;
+            const r = await runSystemAction(sid, action);
+            log.log?.(`[Party] admin ${payload.adminId || '?'} ${payload.action} ${targetId} in ${sid}: ${r?.ok ? 'ok' : r?.code}`);
+            return r;
         },
 
         // ---------- repair ----------
