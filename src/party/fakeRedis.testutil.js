@@ -34,6 +34,7 @@ export const fakeRedis = () => {
         sAdd: async (k, v) => { const s = (m.get(k) instanceof Set ? m.get(k) : new Set()); s.add(v); m.set(k, s); return 1; },
         sRem: async (k, v) => { if (m.get(k) instanceof Set) m.get(k).delete(v); return 1; },
         sMembers: async (k) => (m.get(k) instanceof Set ? [...m.get(k)] : []),
+        sCard: async (k) => (m.get(k) instanceof Set ? m.get(k).size : 0),
         hIncrBy: async (k, f, n) => {
             const v = Number(hash(k).get(f) || 0) + n;
             hash(k).set(f, String(v));

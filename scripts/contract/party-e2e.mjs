@@ -178,9 +178,20 @@ const run = async () => {
         const jx = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: X.token, body: {} });
         check("admin + extra join", ja.status === 200 && jx.status === 200);
 
+        check("join carries audienceCount (party)", typeof jv.json.audienceCount === "number" && jv.json.viewers.length <= 50, JSON.stringify({ c: jv.json.audienceCount, n: jv.json.viewers?.length }));
+
         const sh = await connect(H), sv = await connect(V), sa = await connect(A), sx = await connect(X);
         for (const s of [sh, sv, sa, sx]) s.emit("join_stream", { streamId: sid });
         await wait(1500);
+
+        // ---- batched audience (phase 3) ----
+        const pa = await sh.next("party_audience", (d) => d.streamId === sid && d.recent?.length > 0, 6000);
+        check("host gets one batched party_audience with recent joins", Boolean(pa) && pa.count >= 3 && pa.recent.length <= 5, JSON.stringify(pa)?.slice(0, 300));
+        check("no per-listener user_joined in a party room", !sh.log.some((e) => e.event === "user_joined"));
+        const au = await http("GET", `${LIVE}/api/live-stream/${sid}/audience?limit=1`, { token: V.token });
+        check("audience page 1 of N", au.status === 200 && au.json.viewers?.length === 1 && au.json.count >= 2 && au.json.nextCursor === 1, JSON.stringify(au.json)?.slice(0, 200));
+        const au2 = await http("GET", `${LIVE}/api/live-stream/${sid}/audience?cursor=${au.json?.count - 1}&limit=50`, { token: V.token });
+        check("audience last page has nextCursor null", au2.status === 200 && au2.json.viewers?.length === 1 && au2.json.nextCursor === null, JSON.stringify(au2.json)?.slice(0, 200));
 
         let viewerRoom = null;
         if (rtc) {
@@ -252,6 +263,37 @@ const run = async () => {
         const rm = await sa.ack("party_remove", { streamId: sid, targetSeat: 1 });
         check("admin can't remove the host", rm.success === false, JSON.stringify(rm));
 
+        // ---- multi-target gifts (phase 3): V on seat 7, X on seat 2; the host sends ----
+        const gr = await http("GET", `${LIVE}/api/live-stream/gifts`, { token: H.token });
+        const gift = (gr.json?.data || gr.json?.gifts || []).flatMap((x) => x.gifts || [x])
+            .filter((g) => g.coinCost && !g.isLucky && g.isActive !== false).sort((a, b) => a.coinCost - b.coinCost)[0];
+        const balance = async (u) => (await http("GET", `${LIVE}/api/live-stream/wallet/balance`, { token: u.token })).json?.balance;
+        const giftTo = (u, targetUserIds, clientTxId) =>
+            http("POST", `${LIVE}/api/live-stream/${sid}/send-gift`, { token: u.token, body: { giftId: gift.id, targetUserIds, ...(clientTxId ? { clientTxId } : {}) } });
+        const ns = await giftTo(H, [V.userId, A.userId]);
+        check("gift to an unseated user refused", ns.status === 400 && ns.json?.code === "TARGET_NOT_SEATED", JSON.stringify(ns.json));
+        const sf0 = await giftTo(H, [H.userId]);
+        check("gift to yourself refused", sf0.status === 400 && sf0.json?.code === "SELF_TARGET", JSON.stringify(sf0.json));
+        const b0 = await balance(H);
+        if (gift && b0 >= 2 * gift.coinCost) {
+            const txId = `party-e2e-${Date.now()}`;
+            const mg = await giftTo(H, [V.userId, X.userId], txId);
+            check("gift to 2 seats: 200, both sent", mg.status === 200 && mg.json.results?.length === 2 && mg.json.results.every((r) => r.success), JSON.stringify(mg.json)?.slice(0, 300));
+            check("sendValue = 2 × coinCost", mg.json?.data?.sendValue === 2 * gift.coinCost, JSON.stringify(mg.json?.data));
+            const b1 = await balance(H);
+            check("charged once per receiver", b0 - b1 === 2 * gift.coinCost, JSON.stringify({ b0, b1 }));
+            const rp = await giftTo(H, [V.userId, X.userId], txId);
+            const b2 = await balance(H);
+            check("retry with the same clientTxId charges nothing", b2 === b1, JSON.stringify({ status: rp.status, b1, b2, r: rp.json?.results }));
+        } else {
+            console.log(`  skip multi-gift money checks (host balance ${b0}, gift ${gift?.coinCost})`);
+        }
+        const ab = await balance(A);
+        if (gift && ab < gift.coinCost) {
+            const poor = await giftTo(A, [V.userId, X.userId]);
+            check("insufficient coins: 402, the rest NOT_SENT", poor.status === 402 && poor.json?.code === "INSUFFICIENT_COINS" && poor.json.results?.[1]?.code === "NOT_SENT", JSON.stringify(poor.json)?.slice(0, 300));
+        }
+
         // ---- staff room view ----
         const dv = await http("GET", `${LIVE}/api/live-stream/${sid}`, { token: H.token });
         check("room detail has party + requests for host", Array.isArray(dv.json?.party?.requests) && dv.json.party.mySeat === 1,
@@ -310,6 +352,8 @@ const run = async () => {
             check("female publishes an unmuted mic", await femRoom.mic());
             console.log("  ...  accruing for 95 s (reconcile ticks every 15 s)");
             await wait(95_000);
+            const st = await sf.next("party_seat_time", (d) => d.streamId === sid && d.counting === true && d.secondsToday > 0, 1000);
+            check("party_seat_time counter reaches the seated female", Boolean(st), JSON.stringify(sf.log.filter((e) => e.event === "party_seat_time").slice(-2)));
             const b1 = await basic();
             check("provisional party minutes show while seated (>= 1)",
                 (b1?.partySeatMinutes ?? 0) >= (b0?.partySeatMinutes ?? 0) + 1, JSON.stringify({ before: b0?.partySeatMinutes, now: b1?.partySeatMinutes }));

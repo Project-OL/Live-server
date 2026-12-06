@@ -110,6 +110,20 @@ const defaultDeps = () => ({
         });
         return true;
     },
+    /** Written party seconds for the user's UTC day (party_seat_daily). */
+    dailySeconds: async (userId, dayStartMs) => {
+        const { default: prisma } = await import('../config/prisma.js');
+        const row = await prisma.partySeatDaily.findUnique({
+            where: { userId_rewardDay: { userId, rewardDay: new Date(dayStartMs) } },
+            select: { seconds: true },
+        });
+        return row?.seconds ?? 0;
+    },
+    /** `party_seat_time` to the user's own channel (the timed-seat counter in the app). */
+    notify: async (userId, payload) => {
+        const { broadcastToStream } = await import('../routes/service/socket-live-service.js');
+        broadcastToStream(`user:${userId}`, 'party_seat_time', payload);
+    },
 });
 
 export const createPartyAccrual = (overrides = {}) => {
@@ -168,6 +182,23 @@ export const createPartyAccrual = (overrides = {}) => {
         return seg;
     };
 
+    /**
+     * Tell each user their party seconds today: the written daily total plus the open interval up to
+     * now (`counting: true` while one is open). Best effort: a failed read or emit never affects accrual.
+     */
+    const notifySeatTime = async (sid, users, now) => {
+        if (!users.size) return;
+        const open = (await d.redis.hGetAll(accrualKey(sid)).catch(() => null)) || {};
+        const dayStart = utcDayStart(now);
+        await Promise.allSettled([...users].map(async (userId) => {
+            let o = null;
+            try { o = open[userId] ? JSON.parse(open[userId]) : null; } catch { o = null; }
+            const provisional = o ? Math.max(0, Math.floor((now - Math.max(o.startedAt, dayStart)) / 1000)) : 0;
+            const written = await d.dailySeconds(userId, dayStart);
+            await d.notify(userId, { streamId: sid, counting: Boolean(o), secondsToday: written + provisional });
+        }));
+    };
+
     const openNew = async (sid, userId, seat, at) => {
         const next = { id: d.uuid(), seat, startedAt: at, verifiedAt: at };
         const ok = await cas(sid, userId, '', JSON.stringify(next), { sid, ...next });
@@ -198,6 +229,7 @@ export const createPartyAccrual = (overrides = {}) => {
                     counting.set(s.userId, n);
                 }
             }
+            const countingNow = [...counting.keys()];
 
             // Close what no longer counts (at the last verified moment), advance what does.
             for (const [userId, raw] of Object.entries(open)) {
@@ -229,6 +261,7 @@ export const createPartyAccrual = (overrides = {}) => {
             for (const [userId, seat] of counting) {
                 if (await openNew(sid, userId, seat, now)) out.opened++;
             }
+            if (participants) await notifySeatTime(sid, new Set([...Object.keys(open), ...countingNow]), now).catch(() => { });
             return out;
         },
 
@@ -241,13 +274,18 @@ export const createPartyAccrual = (overrides = {}) => {
             if (!users.size) return 0;
             let closed = 0;
             const now = d.now();
+            const stopped = new Set();
             for (const userId of users) {
                 if (state && seatCounts(state, userId)) continue; // e.g. moved 2 → 3: still counting
                 const raw = await d.redis.hGet(accrualKey(sid), userId);
                 if (!raw) continue;
                 const reason = effects.find((e) => e.userId === userId)?.type || 'SEAT_EVENT';
-                if (await close(sid, userId, raw, now, reason)) closed++;
+                if (await close(sid, userId, raw, now, reason)) {
+                    closed++;
+                    stopped.add(userId);
+                }
             }
+            await notifySeatTime(sid, stopped, now).catch(() => { });
             return closed;
         },
 

@@ -49,14 +49,17 @@ import {
     getFansRankingService,
     sortRoomViewersService,
     startLocalHlsEgressService,
-    getHostStatsService
+    getHostStatsService,
+    getGiftInfoService,
+    isLuckyGift
 } from '../service/serviceLive.js';
 import { sendLuckyGiftService } from '../service/serviceLuckyGift.js';
 import { withLuckyEmitOnce } from '../../modules/luckyGift/emitDedupe.js';
 import { withSheetPublicIds } from '../service/roomPublicId.js';
 import { viewerPlayback } from '../service/liveHlsMode.js';
 import { livekitRoomService } from '../service/livekitPresence.js';
-import { partyService, PARTY_ROOM_TYPE } from '../../party/partyService.js';
+import { partyService, PARTY_ROOM_TYPE, VIDEO_ROOM_TYPE } from '../../party/partyService.js';
+import { validateGiftTargets, sendGiftToTargets, classifyGiftError } from '../../party/partyGifts.js';
 import { withGiftThumbnail } from '../../utils/giftImage.js';
 import { getActiveGiftCatalogPage, GIFT_CATALOG_PAGE_SIZE } from '../../services/giftCatalog.service.js';
 import { isUserRestrictedFast } from '../service/serviceAdmin.js';
@@ -303,6 +306,19 @@ const joinLiveStream = async (req, res) => {
         const { username, isStealth } = userPrivacy;
         const isParty = stream.roomType === PARTY_ROOM_TYPE;
 
+        // Ops-only safety valve for the single SFU (unset = unlimited). Rejoins and the host always pass.
+        const maxListeners = Number(process.env.PARTY_MAX_LISTENERS || 0);
+        if (isParty && maxListeners > 0 && req.userId !== stream.userId && redisClient.isOpen) {
+            const [count, already] = await Promise.all([
+                redisClient.sCard(`stream:active:${stream.streamId}`),
+                redisClient.sIsMember(`stream:active:${stream.streamId}`, req.userId),
+            ]);
+            if (!already && Number(count) >= maxListeners) {
+                joinFailed(403, 'ROOM_FULL', `Party listener cap ${maxListeners}`, stream.streamId);
+                return res.status(403).json({ success: false, code: "ROOM_FULL", message: "This party room is full. Please try again later." });
+            }
+        }
+
         // Batch Step 2: Parallel execution for Token, Redis Join, Active Viewers, Host Profile & Permissions
         const [token, _, viewerIds, host, micPermissionRequired, chatPermissionMode] = await Promise.all([
             // Party: the role comes from the seats (listener / speaker / host), never from the app.
@@ -371,11 +387,15 @@ const joinLiveStream = async (req, res) => {
             hlsUrl,
             stream: streamData,
             viewerCount: finalViewerCount,
-            viewers,
+            viewers: isParty ? viewers.slice(0, AUDIENCE_PAGE_DEFAULT) : viewers,
             host,
             micPermissionRequired,
             chatPermissionMode,
-            ...(isParty ? { party: await partyService.roomView(stream.streamId, req.userId).catch(() => null) } : {})
+            ...(isParty ? {
+                party: await partyService.roomView(stream.streamId, req.userId).catch(() => null),
+                audienceCount: finalViewerCount,
+                audienceNextCursor: finalViewerCount > AUDIENCE_PAGE_DEFAULT ? AUDIENCE_PAGE_DEFAULT : null,
+            } : {})
         });
     } catch (error) {
         joinFailed(400, 'JOIN_ERROR', error.message);
@@ -593,11 +613,16 @@ const getLiveStream = async (req, res) => {
             videoCallCoinsPerMin: host?.videoCallCoinsPerMin ?? null
         };
 
+        // Party rooms can have thousands of listeners: the detail carries the top page only and the
+        // rest comes from GET /:id/audience?cursor= (same order).
+        const isParty = stream.roomType === PARTY_ROOM_TYPE;
+        const shownViewers = isParty ? viewers.slice(0, AUDIENCE_PAGE_DEFAULT) : viewers;
+
         const responseData = {
             success: true,
             data: streamData,
             viewerCount: viewers.length,
-            viewers,
+            viewers: shownViewers,
             host,
             acceptVideoCalls: host?.acceptVideoCalls ?? true,
             isVideoCallEnabled: host?.acceptVideoCalls ?? true,
@@ -612,8 +637,10 @@ const getLiveStream = async (req, res) => {
         if (req.userId === stream.userId) {
             responseData.roomPassword = password || "";
         }
-        if (stream.roomType === PARTY_ROOM_TYPE) {
+        if (isParty) {
             responseData.party = await partyService.roomView(stream.streamId, req.userId).catch(() => null);
+            responseData.audienceCount = viewers.length;
+            responseData.audienceNextCursor = viewers.length > shownViewers.length ? shownViewers.length : null;
         }
 
         return res.json(responseData);
@@ -622,6 +649,38 @@ const getLiveStream = async (req, res) => {
             success: false,
             message: error.message
         });
+    }
+};
+
+const AUDIENCE_PAGE_DEFAULT = 50;
+const AUDIENCE_PAGE_MAX = 100;
+
+/**
+ * GET /:id/audience?cursor=&limit= : the room's viewers in the room-detail order, one page at a
+ * time (party rooms; works for video lives too). `cursor` = offset from the previous page's
+ * `nextCursor` (null on the last page).
+ */
+const getAudience = async (req, res) => {
+    try {
+        const stream = await getLiveStreamService({ id: req.params.id });
+        if (!stream) {
+            return res.status(404).json({ success: false, message: "Stream not found" });
+        }
+        const cursor = Math.max(0, Number.parseInt(req.query.cursor, 10) || 0);
+        const limit = Math.min(AUDIENCE_PAGE_MAX, Math.max(1, Number.parseInt(req.query.limit, 10) || AUDIENCE_PAGE_DEFAULT));
+        const viewerIds = await syncAndGetActiveViewerIds(stream.streamId);
+        const viewers = await sortRoomViewersService({ hostUserId: stream.userId, streamId: stream.streamId, viewerIds });
+        const page = viewers.slice(cursor, cursor + limit);
+        const next = cursor + page.length;
+        return res.json({
+            success: true,
+            streamId: stream.streamId,
+            count: viewers.length,
+            viewers: page,
+            nextCursor: next < viewers.length ? next : null
+        });
+    } catch (error) {
+        return res.status(400).json({ success: false, message: error.message });
     }
 };
 
@@ -1011,6 +1070,8 @@ const getGifts = async (req, res) => {
 
 
 const sendStreamGift = async (req, res) => {
+    // Party: several seats at once (additive; `targetUserId` alone behaves as before).
+    if (Array.isArray(req.body?.targetUserIds)) return sendStreamGiftMulti(req, res);
     try {
         const { giftId, targetUserId, count = 1, clientTxId = null } = req.body;
         const streamDbId = req.params.id;
@@ -1021,7 +1082,94 @@ const sendStreamGift = async (req, res) => {
 
         const giftCount = count
         const result = await sendStreamGiftService({ streamDbId, senderId: req.userId, giftId, targetUserId, count: giftCount, clientTxId });
+        await emitStreamGiftEffects({ req, streamDbId, result });
+        return res.status(200).json(giftSuccessBody(result));
+    } catch (error) {
+        // The debit is synchronous now, so these are the client's real outcome.
+        const e = classifyGiftError(error);
+        return res.status(e.status).json({ success: false, ...(e.code ? { code: e.code } : {}), message: e.message });
+    }
+};
 
+/**
+ * POST /:id/send-gift with `targetUserIds[]` (party rooms): the same gift to 1..11 seated users,
+ * one ledger operation each (see party/partyGifts.js). 200 when at least one was sent, with
+ * per-receiver `results`; otherwise the first failure's status/code.
+ */
+const sendStreamGiftMulti = async (req, res) => {
+    try {
+        const { giftId, targetUserIds, count = 1, clientTxId = null } = req.body;
+        const streamDbId = req.params.id;
+        if (!giftId) {
+            return res.status(400).json({ success: false, message: "giftId is required." });
+        }
+        const stream = await getLiveStreamService({ id: streamDbId });
+        if (!stream || stream.endedAt !== null) {
+            return res.status(404).json({ success: false, code: "ROOM_GONE", message: "Live stream not found or ended." });
+        }
+        if (stream.roomType !== PARTY_ROOM_TYPE) {
+            return res.status(400).json({ success: false, code: "NOT_PARTY", message: "Sending to several receivers is for party rooms." });
+        }
+        const check = validateGiftTargets(targetUserIds, {
+            senderId: req.userId,
+            seated: await partyService.seatedUsers(stream.streamId),
+        });
+        if (!check.ok) {
+            return res.status(400).json({ success: false, code: check.code, message: "Invalid gift receivers.", ...(check.targets ? { targets: check.targets } : {}) });
+        }
+        if (check.targets.length > 1) {
+            const gift = await getGiftInfoService({ giftId });
+            if (gift && isLuckyGift(gift)) {
+                return res.status(400).json({ success: false, code: "LUCKY_SINGLE_TARGET", message: "Lucky gifts go to one receiver at a time." });
+            }
+        }
+
+        const { results } = await sendGiftToTargets({
+            targets: check.targets,
+            clientTxId,
+            sendOne: (target, txId) => sendStreamGiftService({ streamDbId, senderId: req.userId, giftId, targetUserId: target, count, clientTxId: txId }),
+            afterOne: (result) => emitStreamGiftEffects({ req, streamDbId, result }),
+        });
+        const sent = results.filter((r) => r.success);
+        const body = results.map((r) => ({
+            targetUserId: r.targetUserId,
+            success: r.success,
+            ...(r.success ? { transactionId: r.result.transactionId || null, sendValue: giftSuccessBody(r.result).data.sendValue } : { code: r.code, message: r.message }),
+        }));
+        if (!sent.length) {
+            const first = results[0];
+            return res.status(first.status || 400).json({ success: false, ...(first.code ? { code: first.code } : {}), message: first.message, results: body });
+        }
+        const last = giftSuccessBody(sent[sent.length - 1].result);
+        return res.status(200).json({
+            ...last,
+            message: sent.length === results.length ? "Gift sent successfully" : `Gift sent to ${sent.length} of ${results.length}`,
+            data: { ...last.data, sendValue: sent.reduce((a, r) => a + giftSuccessBody(r.result).data.sendValue, 0) },
+            results: body,
+        });
+    } catch (error) {
+        const e = classifyGiftError(error);
+        return res.status(e.status).json({ success: false, ...(e.code ? { code: e.code } : {}), message: e.message });
+    }
+};
+
+const giftSuccessBody = (result) => ({
+    success: true,
+    message: "Gift sent successfully",
+    data: {
+        newBalance: result.newBalance !== undefined ? result.newBalance : (result.senderRemainingCoins !== undefined ? Number(result.senderRemainingCoins) : null),
+        currentLevel: result.currentLevel,
+        isLevelUp: result.isLevelUp,
+        isLucky: result.isLucky || false,
+        sendValue: result.totalCost !== undefined ? Number(result.totalCost) : (Number(result.socketPayload?.gift?.coinCost || 0) * Number(result.socketPayload?.count || 1)),
+        returnValue: result.totalRewardCoins !== undefined ? Number(result.totalRewardCoins) : (result.luckyWin ? Number(result.luckyWin.rewardCoins) : 0),
+        transactionId: result.transactionId || null,
+        category: result.category || null
+    }
+});
+
+/** Everything a committed stream gift triggers: room/user events, wallet, gallery, global banners. */
+const emitStreamGiftEffects = async ({ req, streamDbId, result }) => {
         const emitGiftSentBundle = () => {
             // Broadcast GIFT_SENT to stream UUID, stream DB ID, receiver personal channel, and sender personal channel
             broadcastToStream(result.socketPayload.streamId, "GIFT_SENT", result.socketPayload);
@@ -1081,7 +1229,10 @@ const sendStreamGift = async (req, res) => {
                                 hostName,
                                 hostAvatarUrl,
                                 message: `${hostName} completed the Gift Collection.`,
-                                streamId: result.socketPayload.streamId
+                                streamId: result.socketPayload.streamId,
+                                // Additive: the app opens the party screen for PARTY.
+                                roomType: streamObj?.roomType || VIDEO_ROOM_TYPE,
+                                title: streamObj?.title || null
                             }
                         });
                         console.log(`[Global Announcement] Gallery Completed by host ${hostName}`);
@@ -1114,7 +1265,11 @@ const sendStreamGift = async (req, res) => {
                             giftDisplayImageUrl: result.socketPayload.gift.displayImageUrl || null,
                             coinCost: totalGiftCost,
                             hostName: hostName,
-                            streamId: result.socketPayload.streamId
+                            streamId: result.socketPayload.streamId,
+                            // Additive: party rooms name the seated receiver (not always the host).
+                            roomType: streamObj?.roomType || VIDEO_ROOM_TYPE,
+                            title: streamObj?.title || null,
+                            receiverName: result.socketPayload.receiverName || hostName
                         }
                     };
 
@@ -1127,35 +1282,6 @@ const sendStreamGift = async (req, res) => {
                 }
             });
         }
-
-        return res.status(200).json({
-            success: true,
-            message: "Gift sent successfully",
-            data: {
-                newBalance: result.newBalance !== undefined ? result.newBalance : (result.senderRemainingCoins !== undefined ? Number(result.senderRemainingCoins) : null),
-                currentLevel: result.currentLevel,
-                isLevelUp: result.isLevelUp,
-                isLucky: result.isLucky || false,
-                sendValue: result.totalCost !== undefined ? Number(result.totalCost) : (Number(result.socketPayload?.gift?.coinCost || 0) * Number(result.socketPayload?.count || 1)),
-                returnValue: result.totalRewardCoins !== undefined ? Number(result.totalRewardCoins) : (result.luckyWin ? Number(result.luckyWin.rewardCoins) : 0),
-                transactionId: result.transactionId || null,
-                category: result.category || null
-            }
-        });
-    } catch (error) {
-        // The debit is synchronous now, so these are the client's real outcome.
-        const msg = error.message || "Failed to send gift";
-        if (msg.includes("Insufficient coin")) {
-            return res.status(402).json({ success: false, code: "INSUFFICIENT_COINS", message: msg });
-        }
-        if (msg.includes("frozen")) {
-            return res.status(403).json({ success: false, code: "PERSONAL_COINS_FROZEN", message: msg });
-        }
-        if (error.code === "P2002") {
-            return res.status(409).json({ success: false, code: "IDEM_CONFLICT", message: "Duplicate gift send (already processed)" });
-        }
-        return res.status(400).json({ success: false, message: msg });
-    }
 };
 
 const sendGlobalMessage = async (req, res) => {
@@ -1166,17 +1292,20 @@ const sendGlobalMessage = async (req, res) => {
         }
 
         let resolvedStreamId = streamId || null;
+        let roomType = null;
         if (streamId) {
             const stream = await getLiveStreamService({ id: streamId });
             if (stream) {
                 resolvedStreamId = stream.streamId;
+                roomType = stream.roomType || VIDEO_ROOM_TYPE;
             }
         }
 
         const result = await sendGlobalMessageService({ senderId: req.userId, message, streamId: resolvedStreamId });
 
         // 1. Broadcast global announcement banner to all connected sockets
-        broadcastGlobalMessage("GLOBAL_MESSAGE_SENT", result.socketPayload);
+        // (additive `roomType`: the app opens the party screen for PARTY; null = not sent from a room).
+        broadcastGlobalMessage("GLOBAL_MESSAGE_SENT", { ...result.socketPayload, roomType });
 
         // 2. If sent from inside a live stream room, ALSO create and broadcast as a chat message in that room's chat box
         if (resolvedStreamId) {
@@ -1672,6 +1801,7 @@ router.get('/list', auth, getLiveStreams);
 router.get('/gifts', auth, getGifts);
 router.get('/wallet/balance', auth, getWalletBalance);
 router.get('/:id/rejoin-token', auth, getRejoinToken);
+router.get('/:id/audience', auth, getAudience);
 router.get('/:id', auth, getLiveStream);
 router.post('/:id/message', auth, sendMessage);
 router.get('/:id/messages', auth, getMessages);
