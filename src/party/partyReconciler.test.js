@@ -30,8 +30,9 @@ test("reconciles live parties, re-creates lost state, ends orphans older than th
         redis,
         now: () => now,
         log: { warn() {} },
+        accrual: { retryFailed: async () => 0 },
         liveParties: async () => [{ streamId: "live1", userId: "h1" }, { streamId: "lost", userId: "h2" }],
     });
-    assert.deepEqual(r, { reconciled: 1, recreated: 1, orphans: 2, fixed: 1 });
+    assert.deepEqual(r, { reconciled: 1, recreated: 1, orphans: 2, fixed: 1, opened: 0, closed: 0, retried: 0 });
     assert.deepEqual(svc.calls.sort(), [["end", "gone"], ["end", "orphan"], ["reconcile", "live1"], ["start", "lost", "h2"]].sort());
 });

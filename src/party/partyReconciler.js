@@ -2,6 +2,7 @@ import { client as redisClient } from '../config/redis.js';
 import prisma from '../config/prisma.js';
 import { partyService as defaultService, PARTY_LIVE_SET, PARTY_ROOM_TYPE } from './partyService.js';
 import { partyStateKey } from './partyStore.js';
+import { partyAccrual as defaultAccrual } from './partyAccrual.js';
 
 /**
  * Leader-only repair loop for party rooms (every PARTY_RECONCILE_MS, default 15 s):
@@ -29,10 +30,11 @@ export const reconcileParties = async ({
         prisma.liveStream.findMany({ where: { isLive: true, roomType: PARTY_ROOM_TYPE }, select: { streamId: true, userId: true } }),
     now = () => Date.now(),
     log = console,
+    accrual = defaultAccrual,
 } = {}) => {
     const rows = await liveParties();
     const live = new Map(rows.filter((r) => r.streamId).map((r) => [r.streamId, r.userId]));
-    const out = { reconciled: 0, recreated: 0, orphans: 0, fixed: 0 };
+    const out = { reconciled: 0, recreated: 0, orphans: 0, fixed: 0, opened: 0, closed: 0, retried: 0 };
 
     await inBatches([...live], CONCURRENCY, async ([sid, hostId]) => {
         if (!(await service.isParty(sid))) {
@@ -43,6 +45,8 @@ export const reconcileParties = async ({
         const r = await service.reconcile(sid);
         out.reconciled++;
         out.fixed += r?.fixed || 0;
+        out.opened += r?.accrual?.opened || 0;
+        out.closed += r?.accrual?.closed || 0;
     });
 
     const indexed = await redis.sMembers(PARTY_LIVE_SET);
@@ -56,6 +60,8 @@ export const reconcileParties = async ({
         await service.endParty(sid);
         out.orphans++;
     });
+    // Seat-time segments whose DB write failed earlier.
+    out.retried = await accrual.retryFailed().catch(() => 0);
     return out;
 };
 
@@ -70,7 +76,7 @@ export const startPartyReconciler = () => {
         try {
             const { runAsLeader } = await import('../services/cluster.service.js');
             const r = await runAsLeader('party-reconcile', () => reconcileParties());
-            if (r && (r.fixed || r.recreated || r.orphans)) {
+            if (r && (r.fixed || r.recreated || r.orphans || r.opened || r.closed || r.retried)) {
                 console.log(`[Party] reconcile: ${JSON.stringify(r)}`);
             }
         } catch (err) {

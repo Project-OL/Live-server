@@ -2,6 +2,7 @@ import { client as redisClient } from '../config/redis.js';
 import { partyStore as defaultStore } from './partyStore.js';
 import { isTimedSeat, mayPublish, seatOf, HOST_SEAT, PARTY_SEAT_COUNT, SEAT_CODES } from './partyRules.js';
 import { setPartyPermission, generatePartyToken, listPartyParticipants } from './partyLivekit.js';
+import { partyAccrual as defaultAccrual } from './partyAccrual.js';
 
 /**
  * Party rooms: orchestration around the seat rules (partyRules.js) and store (partyStore.js).
@@ -46,6 +47,7 @@ const defaultDeps = () => {
     return {
         store: defaultStore,
         redis: redisClient,
+        accrual: defaultAccrual,
         now: () => Date.now(),
         lookups: {
             isRoomAdmin: async (sid, userId, hostId) => (await lazyLive()).isStreamAdminService({ streamId: sid, userId, hostUserId: hostId }),
@@ -214,6 +216,8 @@ export const createPartyService = (overrides = {}) => {
         }
 
         if (seatsChanged) jobs.push(buildSnapshot(sid, state).then((snap) => d.emit.toRoom(sid, 'party_seats', snap)));
+        // Timed-seat time: close intervals the new seat state no longer allows (phase 2).
+        jobs.push(d.accrual.onSeatEffects(sid, state, effects));
         if (queueChanged) {
             jobs.push(
                 (async () => {
@@ -303,6 +307,7 @@ export const createPartyService = (overrides = {}) => {
 
         async endParty(sid) {
             await d.redis.sRem(PARTY_LIVE_SET, sid);
+            await d.accrual.closeAll(sid).catch((err) => log.error?.(`[Party] closing seat time failed for ${sid}: ${err.message}`));
             const state = await d.store.destroy(sid);
             if (!state) return;
             await Promise.allSettled(
@@ -397,7 +402,12 @@ export const createPartyService = (overrides = {}) => {
             const state = await d.store.snapshot(sid);
             if (!state) return { fixed: 0 };
             const participants = await d.livekit.list(sid);
-            if (!participants) return { fixed: 0 };
+            // Timed-seat time follows LiveKit's view of the mics (null: nothing opens or grows).
+            const accrual = await d.accrual.tick(sid, state, participants).catch((err) => {
+                log.error?.(`[Party] seat time tick failed for ${sid}: ${err.message}`);
+                return null;
+            });
+            if (!participants) return { fixed: 0, accrual };
             let fixed = 0;
             for (const [identity, p] of participants) {
                 if (identity === state.hostId) continue;
@@ -430,7 +440,7 @@ export const createPartyService = (overrides = {}) => {
                     fixed++;
                 }
             }
-            return { fixed };
+            return { fixed, accrual };
         },
     };
 };
