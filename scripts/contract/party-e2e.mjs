@@ -10,7 +10,8 @@
  * Needs PARTY_ROOMS_ENABLED=true on staging Live-server.
  *
  * Env: CONTRACT_LIVE_BASE, CONTRACT_API_BASE, CONTRACT_PASSWORD, PARTY_E2E_USERS (4 public ids:
- * host,viewer,admin,extra), PARTY_E2E_SKIP_GRACE=1 to skip the 35 s grace wait.
+ * host,viewer,admin,extra), PARTY_E2E_SKIP_GRACE=1 to skip the 35 s grace wait,
+ * PARTY_E2E_FEMALE (public id of a face-verified female) for the timed-seat accrual checks (~2.5 min).
  */
 import fs from "fs";
 import os from "os";
@@ -62,6 +63,8 @@ const LIVE = process.env.CONTRACT_LIVE_BASE || "https://live-staging.offoolive.c
 const API = process.env.CONTRACT_API_BASE || "https://api-staging.offoolive.com/api/v1";
 const PASSWORD = process.env.CONTRACT_PASSWORD || "ValidPass1!";
 const [HOST_ID, VIEWER_ID, ADMIN_ID, EXTRA_ID] = (process.env.PARTY_E2E_USERS || "34216594,34216589,34216697,34216698").split(",");
+/** Public id of a face-verified female QA user (Normal Host eligible): enables the accrual checks. */
+const FEMALE_ID = process.env.PARTY_E2E_FEMALE || "";
 
 const PROD_HOSTS = new Set(["live.offoolive.com", "api.offoolive.com", "offoolive.com"]);
 if ([LIVE, API].some((u) => PROD_HOSTS.has(new URL(u).hostname))) {
@@ -283,6 +286,45 @@ const run = async () => {
         await wait(1000);
         const kv = await http("GET", `${LIVE}/api/live-stream/${sid}`, { token: H.token });
         check("kick freed the seat", !(kv.json?.party?.seats || []).some((s) => s.userId === V.userId));
+
+        // ---- timed-seat accrual → Normal Host basic reward (phase 2) ----
+        if (FEMALE_ID && rtc) {
+            const F = await login(FEMALE_ID);
+            const basic = async () => {
+                const r = await http("GET", `${API}/rewards`, { token: F.token });
+                return (r.json?.data ?? r.json)?.normalHostReward?.basicReward ?? null;
+            };
+            const b0 = await basic();
+            check("female QA user has a basicReward block", Boolean(b0), JSON.stringify(b0)?.slice(0, 200));
+            const jf = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: F.token, body: {} });
+            const sf = await connect(F);
+            sf.emit("join_stream", { streamId: sid });
+            await wait(1000);
+            const femRoom = await lkJoin(jf.json.token);
+            rooms.push(femRoom);
+            await sf.ack("party_request_seat", { streamId: sid });
+            await sh.ack("party_approve", { streamId: sid, targetUserId: F.userId });
+            const fs1 = await sf.next("party_seated");
+            check("female seated on a timed seat (2-4)", fs1?.seat >= 2 && fs1?.seat <= 4, JSON.stringify(fs1));
+            await wait(2000);
+            check("female publishes an unmuted mic", await femRoom.mic());
+            console.log("  ...  accruing for 95 s (reconcile ticks every 15 s)");
+            await wait(95_000);
+            const b1 = await basic();
+            check("provisional party minutes show while seated (>= 1)",
+                (b1?.partySeatMinutes ?? 0) >= (b0?.partySeatMinutes ?? 0) + 1, JSON.stringify({ before: b0?.partySeatMinutes, now: b1?.partySeatMinutes }));
+            check("completedMinutes includes party minutes", b1 && b1.completedMinutes === (b1.liveMinutes ?? 0) + (b1.partySeatMinutes ?? 0), JSON.stringify(b1));
+            const mu = await sf.ack("party_self_mute", { streamId: sid, muted: true });
+            check("female self-mutes", mu.success === true, JSON.stringify(mu));
+            await wait(3000);
+            const b2 = await basic();
+            await wait(35_000); // two ticks while muted: nothing may grow
+            const b3 = await basic();
+            check("muted time doesn't count", b3?.partySeatMinutes === b2?.partySeatMinutes, JSON.stringify({ b2: b2?.partySeatMinutes, b3: b3?.partySeatMinutes }));
+            await sf.ack("party_leave_seat", { streamId: sid });
+            sf.disconnect();
+            console.log(`  info accrual stream=${sid} female=${F.userId} male=${V.userId} host=${H.userId}`);
+        }
 
         for (const s of [sh, sv, sa, sx]) s.connected && s.disconnect();
     } finally {
