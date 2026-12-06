@@ -16,6 +16,9 @@ import { giftImageFields } from '../../utils/giftImage.js';
 import { checkCoinsFrozenFast } from '../../utils/coinRestriction.js';
 import { getOrCreateSessionAlias } from './serviceMessage.js';
 import { queryTopFans, queryFanStanding, queryViewerSpend } from './fansRanking.js';
+import { partyService, partyEnabled, PARTY_ROOM_TYPE, VIDEO_ROOM_TYPE } from '../../party/partyService.js';
+import { generatePartyToken } from '../../party/partyLivekit.js';
+import { PARTY_SEAT_COUNT } from '../../party/partyRules.js';
 
 import {
     cleanOldHlsSegmentsService,
@@ -87,8 +90,16 @@ export const fastGoLiveStreamService = async ({
     userId,
     title,
     heading,
-    isCameraOn = true
+    isCameraOn = true,
+    roomType = VIDEO_ROOM_TYPE
 }) => {
+    const isParty = String(roomType || '').toUpperCase() === PARTY_ROOM_TYPE;
+    if (isParty && !partyEnabled()) {
+        throw new Error("Party rooms are not available yet.");
+    }
+    if (isParty && !redisClient.isOpen) {
+        throw new Error("Could not start the party room. Please try again.");
+    }
     const activeStreamKey = `user:active_stream:${userId}`;
     const suspendedCacheKey = `user:suspended:${userId}`;
 
@@ -179,7 +190,9 @@ export const fastGoLiveStreamService = async ({
         startedAt: now,
         endedAt: null,
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        roomType: isParty ? PARTY_ROOM_TYPE : VIDEO_ROOM_TYPE,
+        seatCount: isParty ? PARTY_SEAT_COUNT : null
     };
 
     if (redisClient.isOpen) {
@@ -189,17 +202,30 @@ export const fastGoLiveStreamService = async ({
         ]);
     }
 
-    if (isCameraOn === false || isCameraOn === "false") {
+    if (isParty) {
+        // Seat 1 = host. A fresh UUID can't collide; false means Redis refused the write.
+        const started = await partyService.startParty(streamId, userId).catch(() => false);
+        if (!started) {
+            await clearLiveStreamRedisKeys({ streamId, userId, id: streamId });
+            throw new Error("Could not start the party room. Please try again.");
+        }
+    } else if (isCameraOn === false || isCameraOn === "false") {
+        // Audio-only party rooms have no camera, so no camera-off accounting.
         await handleCameraStateChangeService({ streamId, isCameraOn: false, userId });
     }
 
-    const token = await generateStreamHostToken(streamId, userId);
+    const token = isParty
+        ? await generatePartyToken(streamId, userId, 'HOST')
+        : await generateStreamHostToken(streamId, userId);
 
     // LIVE-30: the row is written before the response (one INSERT, a few ms). It used to be written
     // in setImmediate, and when that failed the stream lived only in Redis: joins, gifts and the
     // sweeps read the DB and treated it as missing. Retried once; on a second failure the Redis
     // markers are cleared and go-live fails cleanly instead of leaving a half-created stream.
-    const row = { id: streamId, userId, title, heading, coverImageUrl, streamId, streamKey, isLive: true, startedAt: now, endedAt: null };
+    const row = {
+        id: streamId, userId, title, heading, coverImageUrl, streamId, streamKey, isLive: true, startedAt: now, endedAt: null,
+        roomType: createdStream.roomType, seatCount: createdStream.seatCount
+    };
     for (let attempt = 1; ; attempt++) {
         try {
             await prisma.liveStream.create({ data: row });
@@ -212,18 +238,20 @@ export const fastGoLiveStreamService = async ({
             }
             console.error(`[Go Live] DB write failed for stream ${streamId}:`, dbError.message);
             await clearLiveStreamRedisKeys({ streamId, userId, id: streamId });
+            if (isParty) await partyService.endParty(streamId).catch(() => { });
             throw new Error("Could not start the live stream. Please try again.");
         }
     }
 
     publishLiveStatus(userId, true, streamId); // LIVE-60
     // Live room opening alerts: ol-node-rest pushes "X is live now" to followers ~30 s later
-    // if the host is still on this stream. Not awaited; never throws.
-    notifyStreamStarted(userId, streamId);
+    // if the host is still on this stream. Not awaited; never throws. Not for party rooms yet.
+    if (!isParty) notifyStreamStarted(userId, streamId);
 
     return {
         stream: createdStream,
-        token
+        token,
+        party: isParty ? await partyService.roomView(streamId, userId).catch(() => null) : null
     };
 };
 
@@ -296,6 +324,7 @@ export const endLiveStreamService = async ({
                     id: parsed.id || id
                 });
                 await closeLivekitRoom(sid);
+                if (parsed.roomType === PARTY_ROOM_TYPE) await partyService.endParty(sid).catch(() => { });
                 publishLiveStatus(userId, false); // LIVE-60
                 console.log(
                     `[End Stream] Redis-only abort for ${sid} (DB row not ready yet)`
@@ -351,7 +380,14 @@ export const endLiveStreamService = async ({
             userId,
             id: stream.id
         });
+        if (stream.roomType === PARTY_ROOM_TYPE) await partyService.endParty(stream.streamId || stream.id).catch(() => { });
         return { stream: fresh || stream, alreadyEnded: true };
+    }
+
+    if (stream.roomType === PARTY_ROOM_TYPE) {
+        // Seats, queue, pointers and seat timers go now; LiveKit closes the room below as for live.
+        await partyService.endParty(stream.streamId || id).catch((err) =>
+            console.error(`[Party] endParty failed for ${stream.streamId}:`, err.message));
     }
 
     if (isProduction && stream.playbackId) {
@@ -565,13 +601,17 @@ export const calculateDistanceKm = (lat1, lon1, lat2, lon2) => {
     return parseFloat((R * c).toFixed(2));
 };
 
-export const getLiveStreamsService = async ({ page = 1, limit = 20, country = null, followerUserId = null, followingOnly = false, nearbyOnly = false, userLat = null, userLng = null, minKm = 9, maxKm = 40 } = {}) => {
+export const getLiveStreamsService = async ({ page = 1, limit = 20, country = null, followerUserId = null, followingOnly = false, nearbyOnly = false, userLat = null, userLng = null, minKm = 9, maxKm = 40, roomType = VIDEO_ROOM_TYPE } = {}) => {
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.max(1, parseInt(limit, 10) || 20);
     const skip = (pageNum - 1) * limitNum;
+    // Party rooms list separately (?roomType=PARTY); the default feed stays video-only so the
+    // shipped app never opens an audio room as a video live.
+    const rt = String(roomType || '').toUpperCase() === PARTY_ROOM_TYPE ? PARTY_ROOM_TYPE : VIDEO_ROOM_TYPE;
 
     let whereClause = {
-        isLive: true
+        isLive: true,
+        roomType: rt
     };
 
     const normCountry = (country && typeof country === 'string') ? country.trim().toLowerCase() : null;
@@ -607,7 +647,7 @@ export const getLiveStreamsService = async ({ page = 1, limit = 20, country = nu
 
         // Fetch all active streams and their hosts' locations
         const allActiveStreams = await prisma.liveStream.findMany({
-            where: { isLive: true },
+            where: { isLive: true, roomType: rt },
             orderBy: { startedAt: 'desc' }
         });
 
@@ -697,11 +737,11 @@ export const getLiveStreamsService = async ({ page = 1, limit = 20, country = nu
         const [idRows, countRows] = await Promise.all([
             prisma.$queryRaw`
                 SELECT ls.id FROM live_streams ls JOIN users u ON u.id::text = ls.user_id::text
-                WHERE ls.is_live = true AND lower(u.country) = lower(${c})
+                WHERE ls.is_live = true AND ls.room_type = ${rt} AND lower(u.country) = lower(${c})
                 ORDER BY ls.started_at DESC OFFSET ${skip} LIMIT ${limitNum}`,
             prisma.$queryRaw`
                 SELECT count(*)::int AS n FROM live_streams ls JOIN users u ON u.id::text = ls.user_id::text
-                WHERE ls.is_live = true AND lower(u.country) = lower(${c})`
+                WHERE ls.is_live = true AND ls.room_type = ${rt} AND lower(u.country) = lower(${c})`
         ]);
         const total = countRows[0]?.n ?? 0;
         const ids = idRows.map((r) => r.id);
@@ -2432,6 +2472,7 @@ export const getHostStatsService = async ({ hostUserId, period = "today" }) => {
         const streams = await prisma.liveStream.findMany({
             where: {
                 userId: hostUserId,
+                roomType: VIDEO_ROOM_TYPE, // the host's party time is not live time
                 endedAt: {
                     gte: startDate,
                     lt: endDate
@@ -2507,6 +2548,7 @@ export const getHostStatsService = async ({ hostUserId, period = "today" }) => {
         const mostRecentEndedStream = await prisma.liveStream.findFirst({
             where: {
                 userId: hostUserId,
+                roomType: VIDEO_ROOM_TYPE,
                 isLive: false,
                 endedAt: {
                     gte: ranges.today.start,

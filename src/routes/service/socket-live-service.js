@@ -24,6 +24,9 @@ import { sendLuckyGiftService } from './serviceLuckyGift.js';
 import { withLuckyEmitOnce } from '../../modules/luckyGift/emitDedupe.js';
 import { roomPublicId } from './roomPublicId.js';
 import { recordSheetInvite, clearSheetInvite, resolveSheetInviteAccept } from './sheetInvite.js';
+import { attachPartySocket } from '../../party/partySocket.js';
+import { startPartyReconciler } from '../../party/partyReconciler.js';
+import { partyService, GRACE_TIMER as PARTY_GRACE_TIMER, MUTE_TIMER as PARTY_MUTE_TIMER } from '../../party/partyService.js';
 import { client as redisClient } from '../../config/redis.js';
 import { isUserRestrictedFast } from './serviceAdmin.js';
 import { clearHostReturnTimeout } from '../../modules/videoCall/service.js';
@@ -131,6 +134,11 @@ registerDurableHandler(SHEET_UNMUTE_TIMER, async (key) => {
     }
 });
 
+// Party rooms (src/party): a seat kept through a network drop is freed when the grace ends; a host
+// mute lifts after 30 minutes. Keys are "<streamId>:<userId>".
+registerDurableHandler(PARTY_GRACE_TIMER, (key, payload) => partyService.onGraceTimer(key, payload));
+registerDurableHandler(PARTY_MUTE_TIMER, (key) => partyService.onMuteTimer(key));
+
 const checkUserRestriction = async (userId, type) => {
     try {
         if (typeof isUserRestrictedFast === 'function') {
@@ -166,6 +174,7 @@ export const setupLiveSockets = (io) => {
     startStreamHeartbeatMonitor(io);
     startTrafficSnapshot(io);
     startActiveStreamReconciler();
+    startPartyReconciler();
     io.on("connection", (socket) => {
         // F02: the verified id, never the client's claim when a valid token exists.
         const userId = socketUserId(socket);
@@ -173,6 +182,7 @@ export const setupLiveSockets = (io) => {
             socket.join(`user:${userId}`);
             console.log(`[Socket] User ${userId} joined personal channel user:${userId}`);
         }
+        const party = attachPartySocket(socket, userId);
 
         socket.on("stream_heartbeat", async ({ streamId }) => {
             if (streamId) {
@@ -187,6 +197,7 @@ export const setupLiveSockets = (io) => {
             socket.data.streamId = streamId;
             socket.data.userId = userId;
             console.log(`[Socket] User ${userId || 'unknown'} joined stream room: ${streamId}`);
+            await party.onJoin(streamId);
 
             if (userId) {
                 try {
@@ -365,6 +376,7 @@ export const setupLiveSockets = (io) => {
                 delete socket.data.streamId;
             }
             console.log(`[Socket] User ${userId || 'unknown'} left stream room: ${streamId}`);
+            await party.onLeave(streamId);
             if (userId) {
                 try {
                     await removeUserFromSheetService({ streamId, userId });
@@ -387,6 +399,8 @@ export const setupLiveSockets = (io) => {
             // Server shutdown/deploy (LIVE-09 L6): the close is ours. Keep seats, viewer
             // sets and the stream as they are; clients reconnect and re-join. This is
             // what an abrupt pm2 restart always did (no disconnect handlers ran).
+            // Party presence only lowers its socket count then (seats stay; see partySocket.js).
+            await party.onDisconnect(isShuttingDown());
             if (isShuttingDown()) return;
 
             console.log(`[Socket] User ${userId || 'unknown'} disconnected`);

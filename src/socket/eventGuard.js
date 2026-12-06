@@ -25,7 +25,11 @@ export const HANDLED_EVENTS = new Set([
     "accept_sheet_invite", "toggle_mic_permission", "set_chat_permission", "request_to_join_sheet",
     "accept_sheet_request", "reject_sheet_request", "toggle_sheet_mute", "toggle_self_mute",
     "remove_from_sheet", "toggle_camera_state", "leave_sheet", "clear_chat", "send_gift",
-    "send_lucky_gift", "SEND_MESSAGE", "network_quality"
+    "send_lucky_gift", "SEND_MESSAGE", "network_quality",
+    // Party rooms (src/party/partySocket.js validates and rate-limits these itself).
+    "party_request_seat", "party_cancel_request", "party_accept_invite", "party_decline_invite",
+    "party_move_seat", "party_leave_seat", "party_self_mute", "party_approve", "party_reject",
+    "party_invite", "party_remove", "party_host_mute", "party_state"
 ]);
 
 // [type, required, max] per field; `id` = non-empty string or finite number up to max chars.

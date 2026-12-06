@@ -256,7 +256,8 @@ const checkStream = async (io, stream, now) => {
             // "never connected" ghost and gets the full heartbeat grace instead.
             markHostConfirmed(streamIdKey).catch(() => { });
             clearHostAbsent(streamIdKey);
-            const noVideoMs = await hostNoVideoMs(streamIdKey, hostUserId, now);
+            // Party rooms are audio-only: the host never publishes video.
+            const noVideoMs = stream.roomType === 'PARTY' ? null : await hostNoVideoMs(streamIdKey, hostUserId, now);
             if (noVideoMs !== null && noVideoMs >= HOST_NOVIDEO_MAX_MS) {
                 if (hostNoVideoMode() === 'enforce') {
                     console.warn(`[Host No Video] Stream ${streamIdKey} host in LiveKit without video for ${noVideoMs} ms; ending (HOST_MEDIA_LOST).`);

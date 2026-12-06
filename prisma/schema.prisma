@@ -2005,6 +2005,9 @@ model LiveStream {
   effectiveDurationSeconds Int       @default(0) @map("effective_duration_seconds")
   /// BE-04: why the stream ended (endLiveStreamService reason). Migration lives in ol-node-rest.
   endReason                String?   @map("end_reason") @db.VarChar(64)
+  /// VIDEO | PARTY (party rooms plan). Migration 20261206100000 lives in ol-node-rest.
+  roomType                 String    @default("VIDEO") @map("room_type") @db.VarChar(16)
+  seatCount                Int?      @map("seat_count") @db.SmallInt
   createdAt                DateTime  @default(now()) @map("created_at")
   updatedAt                DateTime  @updatedAt @map("updated_at")
 

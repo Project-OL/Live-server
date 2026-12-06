@@ -3,7 +3,9 @@ import Joi from 'joi';
 export const createLiveSchema = Joi.object({
     title: Joi.string().trim().required(),
     heading: Joi.string().trim().required(),
-    isCameraOn: Joi.boolean().optional().allow(null, '')
+    isCameraOn: Joi.boolean().optional().allow(null, ''),
+    // Party rooms: 12-seat audio room. Absent = VIDEO (every shipped app).
+    roomType: Joi.string().trim().uppercase().valid('VIDEO', 'PARTY').optional().allow(null, '')
 }).unknown(true);
 
 export const sendMessageSchema = Joi.object({
