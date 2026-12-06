@@ -313,7 +313,9 @@ const run = async () => {
             const b1 = await basic();
             check("provisional party minutes show while seated (>= 1)",
                 (b1?.partySeatMinutes ?? 0) >= (b0?.partySeatMinutes ?? 0) + 1, JSON.stringify({ before: b0?.partySeatMinutes, now: b1?.partySeatMinutes }));
-            check("completedMinutes includes party minutes", b1 && b1.completedMinutes === (b1.liveMinutes ?? 0) + (b1.partySeatMinutes ?? 0), JSON.stringify(b1));
+            // completedMinutes floors live+party seconds (capped at requiredMinutes), so it may be 1 above the sum of the floors.
+            const parts = (b1?.liveMinutes ?? 0) + (b1?.partySeatMinutes ?? 0);
+            check("completedMinutes includes party minutes", b1 && (b1.completedMinutes === b1.requiredMinutes || b1.completedMinutes - parts <= 1) && b1.completedMinutes >= Math.min(parts, b1.requiredMinutes), JSON.stringify(b1));
             const mu = await sf.ack("party_self_mute", { streamId: sid, muted: true });
             check("female self-mutes", mu.success === true, JSON.stringify(mu));
             await wait(3000);
