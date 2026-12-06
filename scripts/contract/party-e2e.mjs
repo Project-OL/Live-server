@@ -1,0 +1,302 @@
+#!/usr/bin/env node
+/**
+ * Party rooms end-to-end check against STAGING (never production), with the QA accounts.
+ *
+ *   node scripts/contract/party-e2e.mjs
+ *
+ * Drives the real flow: go-live PARTY → list → join → seat request / approve / move / mute / leave /
+ * reject → room admin approves → network-drop grace → kick → end. Checks REST shapes, socket events,
+ * acks and the LiveKit grants inside the issued tokens (listener hidden + no publish, speaker mic-only).
+ * Needs PARTY_ROOMS_ENABLED=true on staging Live-server.
+ *
+ * Env: CONTRACT_LIVE_BASE, CONTRACT_API_BASE, CONTRACT_PASSWORD, PARTY_E2E_USERS (4 public ids:
+ * host,viewer,admin,extra), PARTY_E2E_SKIP_GRACE=1 to skip the 35 s grace wait.
+ */
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { createRequire } from "module";
+import { pathToFileURL } from "url";
+
+const require = createRequire(import.meta.url);
+const { io } = require("socket.io-client");
+
+/**
+ * Optional real-LiveKit checks: PARTY_E2E_NODE_MODULES = a folder with @livekit/rtc-node installed
+ * (kept out of this repo: native binary). Without it, the host never reaches LiveKit and the ghost
+ * sweep ends the room after ~20 s, so the grace check is skipped.
+ */
+const LK_URL = process.env.PARTY_E2E_LIVEKIT_URL || "wss://stream.offoolive.com";
+let rtc = null;
+if (process.env.PARTY_E2E_NODE_MODULES) {
+    const req = createRequire(path.join(process.env.PARTY_E2E_NODE_MODULES, "package.json"));
+    rtc = await import(pathToFileURL(req.resolve("@livekit/rtc-node")).href);
+}
+
+/** Join LiveKit; `mic()` tries to publish a microphone track (resolves true/false). */
+const lkJoin = async (token) => {
+    const room = new rtc.Room();
+    await room.connect(LK_URL, token, { autoSubscribe: false, dynacast: false });
+    room.mic = async () => {
+        try {
+            const source = new rtc.AudioSource(48000, 1);
+            const track = rtc.LocalAudioTrack.createAudioTrack("mic", source);
+            const opts = new rtc.TrackPublishOptions();
+            opts.source = rtc.TrackSource.SOURCE_MICROPHONE;
+            await Promise.race([
+                room.localParticipant.publishTrack(track, opts),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("publish timeout")), 8000)),
+            ]);
+            room.micTimer = setInterval(() => source.captureFrame(new rtc.AudioFrame(new Int16Array(480), 48000, 1, 480)).catch(() => {}), 10);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+    room.leave = async () => { clearInterval(room.micTimer); await room.disconnect().catch(() => {}); };
+    return room;
+};
+const sees = (room, identity) => [...room.remoteParticipants.values()].some((p) => p.identity === identity);
+
+const LIVE = process.env.CONTRACT_LIVE_BASE || "https://live-staging.offoolive.com";
+const API = process.env.CONTRACT_API_BASE || "https://api-staging.offoolive.com/api/v1";
+const PASSWORD = process.env.CONTRACT_PASSWORD || "ValidPass1!";
+const [HOST_ID, VIEWER_ID, ADMIN_ID, EXTRA_ID] = (process.env.PARTY_E2E_USERS || "34216594,34216589,34216697,34216698").split(",");
+
+const PROD_HOSTS = new Set(["live.offoolive.com", "api.offoolive.com", "offoolive.com"]);
+if ([LIVE, API].some((u) => PROD_HOSTS.has(new URL(u).hostname))) {
+    console.error("Refusing to run against production.");
+    process.exit(2);
+}
+
+let failures = 0;
+let passes = 0;
+const check = (name, cond, extra = "") => {
+    if (cond) {
+        passes++;
+        console.log(`  ok   ${name}`);
+    } else {
+        failures++;
+        console.log(`  FAIL ${name} ${extra}`);
+    }
+};
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const http = async (method, url, { token, body } = {}) => {
+    const res = await fetch(url, {
+        method,
+        headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(20000),
+    });
+    let json = null;
+    try { json = await res.json(); } catch {}
+    return { status: res.status, json };
+};
+
+const TOKEN_CACHE = path.join(os.tmpdir(), "live-server-contract-tokens.json");
+const readCache = () => { try { return JSON.parse(fs.readFileSync(TOKEN_CACHE, "utf8")); } catch { return {}; } };
+const payload = (t) => JSON.parse(Buffer.from(t.split(".")[1], "base64url").toString());
+
+const login = async (publicId) => {
+    const key = `${API}|${publicId}`;
+    const cached = readCache()[key];
+    if (cached && payload(cached).exp * 1000 > Date.now() + 5 * 60 * 1000) return { token: cached, userId: payload(cached).userId };
+    const r = await http("POST", `${API}/auth/login/password`, {
+        body: { provider: "publicId", identifier: publicId, password: PASSWORD, deviceName: "party-e2e", deviceId: `party-e2e-${publicId}` },
+    });
+    const token = r.json?.data?.accessToken ?? r.json?.accessToken;
+    if (!token) throw new Error(`login failed for ${publicId}: HTTP ${r.status}`);
+    try { fs.writeFileSync(TOKEN_CACHE, JSON.stringify({ ...readCache(), [key]: token }), { mode: 0o600 }); } catch {}
+    return { token, userId: payload(token).userId };
+};
+
+/** Socket with an event log; `next(event, pred)` waits for a matching event. */
+const connect = (u) =>
+    new Promise((resolve, reject) => {
+        const s = io(LIVE, { transports: ["websocket"], auth: { token: u.token, userId: u.userId }, query: { userId: u.userId }, reconnection: false });
+        s.log = [];
+        s.waiters = [];
+        s.onAny((event, data) => {
+            s.log.push({ event, data });
+            s.waiters = s.waiters.filter((w) => (w.event === event && w.pred(data) ? (w.resolve(data), false) : true));
+        });
+        s.next = (event, pred = () => true, ms = 6000) => {
+            const seen = s.log.find((e) => e.event === event && pred(e.data) && !e.used);
+            if (seen) { seen.used = true; return Promise.resolve(seen.data); }
+            return new Promise((res) => {
+                const w = { event, pred, resolve: res };
+                s.waiters.push(w);
+                setTimeout(() => { s.waiters = s.waiters.filter((x) => x !== w); res(null); }, ms);
+            });
+        };
+        s.ack = (event, data) => s.timeout(8000).emitWithAck(event, data).catch((e) => ({ success: false, code: `NO_ACK:${e.message}` }));
+        s.once("connect", () => resolve(s));
+        s.once("connect_error", reject);
+    });
+
+const grants = (lkToken) => payload(lkToken).video || {};
+const isListener = (g) => g.canPublish === false && g.hidden === true;
+const isSpeaker = (g) => g.canPublish === true && !g.hidden && JSON.stringify(g.canPublishSources || []).toLowerCase().includes("microphone");
+
+const run = async () => {
+    const [H, V, A, X] = await Promise.all([HOST_ID, VIEWER_ID, ADMIN_ID, EXTRA_ID].map(login));
+    console.log("party e2e on", LIVE);
+
+    // ---- go live ----
+    const gl = await http("POST", `${LIVE}/api/live-stream/go-live`, { token: H.token, body: { title: "Party e2e", heading: "e2e", roomType: "PARTY" } });
+    check("go-live PARTY 201", gl.status === 201, JSON.stringify(gl.json)?.slice(0, 200));
+    if (gl.status !== 201) return;
+    const sid = gl.json.data.streamId;
+    check("data.roomType PARTY, seatCount 12", gl.json.data.roomType === "PARTY" && gl.json.data.seatCount === 12);
+    check("host on seat 1", gl.json.party?.seats?.[0]?.isHost === true && gl.json.party.seats[0].userId === H.userId);
+    check("host token is mic-only speaker", isSpeaker(grants(gl.json.token)), JSON.stringify(grants(gl.json.token)));
+    const rooms = [];
+    let hostRoom = null;
+    if (rtc) {
+        hostRoom = await lkJoin(gl.json.token);
+        rooms.push(hostRoom);
+        check("host publishes a mic in LiveKit", await hostRoom.mic());
+    }
+
+    try {
+        // ---- list ----
+        const lp = await http("GET", `${LIVE}/api/live-stream/list?roomType=PARTY&country=global&limit=50`, { token: V.token });
+        check("party list has the room", (lp.json?.data || []).some((s) => s.streamId === sid));
+        const lv = await http("GET", `${LIVE}/api/live-stream/list?country=global&limit=100`, { token: V.token });
+        check("default list hides party rooms", lv.status === 200 && !(lv.json?.data || []).some((s) => s.streamId === sid));
+
+        // ---- join ----
+        const jv = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: V.token, body: {} });
+        check("viewer join 200 webrtc", jv.status === 200 && jv.json.mode === "webrtc", `${jv.status} ${jv.json?.message || ""}`);
+        check("viewer token is hidden listener", isListener(grants(jv.json.token)), JSON.stringify(grants(jv.json.token)));
+        check("join returns party view (12 seats, not seated)", jv.json.party?.seats?.length === 12 && jv.json.party.mySeat === null);
+        const ja = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: A.token, body: {} });
+        const jx = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: X.token, body: {} });
+        check("admin + extra join", ja.status === 200 && jx.status === 200);
+
+        const sh = await connect(H), sv = await connect(V), sa = await connect(A), sx = await connect(X);
+        for (const s of [sh, sv, sa, sx]) s.emit("join_stream", { streamId: sid });
+        await wait(1500);
+
+        let viewerRoom = null;
+        if (rtc) {
+            viewerRoom = await lkJoin(jv.json.token);
+            rooms.push(viewerRoom);
+            await wait(1500);
+            check("LiveKit: host does not see the hidden listener", !sees(hostRoom, V.userId));
+            check("LiveKit: listener can't publish a mic", (await viewerRoom.mic()) === false);
+        }
+
+        // ---- request → approve ----
+        const r1 = await sv.ack("party_request_seat", { streamId: sid });
+        check("request ack ok", r1.success === true, JSON.stringify(r1));
+        const q = await sh.next("party_queue", (d) => d.requests?.some((r) => r.userId === V.userId));
+        check("host gets the queue", Boolean(q));
+        const ap = await sh.ack("party_approve", { streamId: sid, targetUserId: V.userId });
+        check("approve ack ok", ap.success === true, JSON.stringify(ap));
+        const seated = await sv.next("party_seated");
+        check("viewer seated on seat 2", seated?.seat === 2, JSON.stringify(seated));
+        if (rtc) {
+            await wait(2000);
+            check("LiveKit: seated user publishes a mic on the same connection", await viewerRoom.mic());
+            await wait(1500);
+            check("LiveKit: host now sees the speaker", sees(hostRoom, V.userId));
+        }
+        const snap = await sx.next("party_seats", (d) => d.seats?.[1]?.userId === V.userId);
+        check("room gets the seat snapshot", Boolean(snap));
+        const rj = await http("GET", `${LIVE}/api/live-stream/${sid}/rejoin-token`, { token: V.token });
+        check("rejoin token now speaker", rj.status === 200 && isSpeaker(grants(rj.json.token)), JSON.stringify(rj.json)?.slice(0, 200));
+
+        // ---- move, refusals ----
+        const mv = await sv.ack("party_move_seat", { streamId: sid, seat: 7 });
+        check("move to seat 7", mv.success === true, JSON.stringify(mv));
+        const m1 = await sv.ack("party_move_seat", { streamId: sid, seat: 1 });
+        check("seat 1 refused", m1.success === false, JSON.stringify(m1));
+        const ls = await sv.ack("request_to_join_sheet", { streamId: sid });
+        check("live sheet event refused in party (PARTY_ROOM)", ls?.code === "PARTY_ROOM", JSON.stringify(ls));
+        const na = await sx.ack("party_approve", { streamId: sid, targetUserId: V.userId });
+        check("plain user can't approve", na.success === false && na.code === "NOT_AUTHORIZED", JSON.stringify(na));
+        const bad = await sv.ack("party_move_seat", { streamId: sid, seat: 99 });
+        check("bad payload refused", bad.code === "INVALID_PAYLOAD", JSON.stringify(bad));
+
+        // ---- host mute ----
+        const hm = await sh.ack("party_host_mute", { streamId: sid, targetSeat: 7, muted: true });
+        check("host mute by seat", hm.success === true, JSON.stringify(hm));
+        const rjm = await http("GET", `${LIVE}/api/live-stream/${sid}/rejoin-token`, { token: V.token });
+        check("host-muted user rejoins as listener", isListener(grants(rjm.json.token)));
+        const su = await sv.ack("party_self_mute", { streamId: sid, muted: false });
+        check("self-unmute refused while host-muted", su.success === false && su.code === "HOST_MUTED", JSON.stringify(su));
+        const hu = await sh.ack("party_host_mute", { streamId: sid, targetUserId: V.userId, muted: false });
+        check("host unmute", hu.success === true);
+
+        // ---- room admin ----
+        // Room admins persist per host (host:admins + live_stream_admins), so toggle until promoted.
+        let ta = await http("POST", `${LIVE}/api/live-stream/${sid}/toggle-admin`, { token: H.token, body: { targetUserId: A.userId } });
+        if (ta.json?.isAdmin === false) ta = await http("POST", `${LIVE}/api/live-stream/${sid}/toggle-admin`, { token: H.token, body: { targetUserId: A.userId } });
+        check("make room admin", ta.status === 200 && ta.json?.isAdmin === true, JSON.stringify(ta.json)?.slice(0, 200));
+        const rx = await sx.ack("party_request_seat", { streamId: sid });
+        check("extra requests", rx.success === true);
+        const aq = await sa.next("party_queue", (d) => d.requests?.some((r) => r.userId === X.userId));
+        check("room admin gets the queue", Boolean(aq));
+        const rej = await sa.ack("party_reject", { streamId: sid, targetUserId: X.userId });
+        check("admin rejects", rej.success === true, JSON.stringify(rej));
+        check("extra told rejected", Boolean(await sx.next("party_request_rejected")));
+        await sx.ack("party_request_seat", { streamId: sid });
+        const aap = await sa.ack("party_approve", { streamId: sid, targetUserId: X.userId });
+        const xs = await sx.next("party_seated");
+        check("admin approves → lowest free seat (2)", aap.success === true && xs?.seat === 2, JSON.stringify({ aap, xs }));
+        const rm = await sa.ack("party_remove", { streamId: sid, targetSeat: 1 });
+        check("admin can't remove the host", rm.success === false, JSON.stringify(rm));
+
+        // ---- staff room view ----
+        const dv = await http("GET", `${LIVE}/api/live-stream/${sid}`, { token: H.token });
+        check("room detail has party + requests for host", Array.isArray(dv.json?.party?.requests) && dv.json.party.mySeat === 1,
+            `${dv.status} party=${JSON.stringify(dv.json?.party)?.slice(0, 200)}`);
+        const dx = await http("GET", `${LIVE}/api/live-stream/${sid}`, { token: X.token });
+        check("room detail hides requests from users", dx.json?.party && dx.json.party.requests === undefined && dx.json.party.mySeat === 2,
+            `party=${JSON.stringify(dx.json?.party)?.slice(0, 200)}`);
+
+        // ---- leave seat ----
+        const lv2 = await sv.ack("party_leave_seat", { streamId: sid });
+        const un = await sv.next("party_unseated");
+        check("leave seat", lv2.success === true && un?.reason === "LEFT", JSON.stringify({ lv2, un }));
+
+        // ---- network drop: grace then free ----
+        if (!process.env.PARTY_E2E_SKIP_GRACE && rtc) {
+            sx.disconnect();
+            await wait(3000);
+            const g1 = await http("GET", `${LIVE}/api/live-stream/${sid}`, { token: H.token });
+            const seat2 = g1.json?.party?.seats?.[1];
+            check("dropped user keeps the seat, marked away", seat2?.userId === X.userId && seat2.away === true, JSON.stringify(seat2));
+            console.log("  ...  waiting 35 s for the seat grace");
+            await wait(35000);
+            const g2 = await http("GET", `${LIVE}/api/live-stream/${sid}`, { token: H.token });
+            check("seat freed after the grace", g2.json?.party?.seats?.[1]?.empty === true, `${g2.status} ${JSON.stringify(g2.json?.party?.seats?.[1] ?? g2.json)?.slice(0, 300)}`);
+        }
+
+        // ---- kick ----
+        await sv.ack("party_request_seat", { streamId: sid });
+        await sh.ack("party_approve", { streamId: sid, targetUserId: V.userId });
+        const k = await http("POST", `${LIVE}/api/live-stream/${sid}/kick`, { token: H.token, body: { targetUserId: V.userId } });
+        check("kick 200", k.status === 200, JSON.stringify(k.json)?.slice(0, 200));
+        await wait(1000);
+        const kv = await http("GET", `${LIVE}/api/live-stream/${sid}`, { token: H.token });
+        check("kick freed the seat", !(kv.json?.party?.seats || []).some((s) => s.userId === V.userId));
+
+        for (const s of [sh, sv, sa, sx]) s.connected && s.disconnect();
+    } finally {
+        for (const r of rooms) await r.leave();
+        const end = await http("POST", `${LIVE}/api/live-stream/end/${sid}`, { token: H.token });
+        check("end 200", end.status === 200, JSON.stringify(end.json)?.slice(0, 200));
+        const after = await http("GET", `${LIVE}/api/live-stream/${sid}`, { token: H.token });
+        check("ended room has no party view", !after.json?.party, JSON.stringify(after.json?.party)?.slice(0, 100));
+    }
+};
+
+run()
+    .catch((err) => { failures++; console.error("ERROR", err); })
+    .finally(() => {
+        console.log(`\n${passes} passed, ${failures} failed`);
+        process.exit(failures ? 1 : 0);
+    });
