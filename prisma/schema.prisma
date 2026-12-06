@@ -2014,6 +2014,36 @@ model LiveStream {
   @@map("live_streams")
 }
 
+/// Party rooms: one closed counted interval of timed-seat time (seats 2-4, face-verified female,
+/// present + mic unmuted). id = Live-server accrual id (idempotent writes). Written by Live-server.
+model PartySeatSegment {
+  id        String   @id @db.Uuid
+  streamId  String   @map("stream_id") @db.VarChar(64)
+  userId    String   @map("user_id") @db.Uuid
+  seatIndex Int      @map("seat_index") @db.SmallInt
+  startedAt DateTime @map("started_at") @db.Timestamptz(3)
+  endedAt   DateTime @map("ended_at") @db.Timestamptz(3)
+  seconds   Int
+  rewardDay DateTime @map("reward_day") @db.Date
+  endReason String   @map("end_reason") @db.VarChar(32)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([userId, rewardDay])
+  @@index([streamId])
+  @@map("party_seat_segments")
+}
+
+/// Party timed-seat seconds per user per UTC day (Normal Host basic reward input).
+model PartySeatDaily {
+  userId    String   @map("user_id") @db.Uuid
+  rewardDay DateTime @map("reward_day") @db.Date
+  seconds   Int      @default(0)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@id([userId, rewardDay])
+  @@map("party_seat_daily")
+}
+
 /// BE-03: live / call / socket / app failure events with a severity (90 days). Table owned by
 /// ol-node-rest's migration 20261026200000_live_failure_events; Live-server writes it.
 model LiveFailureEvent {

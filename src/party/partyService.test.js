@@ -4,6 +4,10 @@ import { createPartyStore } from "./partyStore.js";
 import { createPartyService, GRACE_TIMER, MUTE_TIMER, PARTY_SEAT_GRACE_MS, LK_MISS_PASSES } from "./partyService.js";
 import { HOST_MUTE_MS } from "./partyRules.js";
 import { fakeRedis } from "./fakeRedis.testutil.js";
+import { createPartyAccrual } from "./partyAccrual.js";
+
+const fakeAccrual = (redis, now) =>
+    createPartyAccrual({ redis, now, log: quiet, isVerifiedFemale: async () => true, writeSegment: async () => true });
 
 const SID = "room1";
 const HOST = "host";
@@ -16,6 +20,7 @@ const setup = ({ admins = [], restricted = [], mystery = [] } = {}) => {
     const svc = createPartyService({
         redis,
         store: createPartyStore({ redis, log: quiet }),
+        accrual: fakeAccrual(redis, () => now),
         now: () => now,
         log: quiet,
         lookups: {
@@ -267,6 +272,7 @@ const createPartyServiceWithList = (t, lk) =>
     createPartyService({
         redis: t.redis,
         store: createPartyStore({ redis: t.redis, log: quiet }),
+        accrual: fakeAccrual(t.redis, () => t.now),
         now: () => t.now,
         log: quiet,
         lookups: {
