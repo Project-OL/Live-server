@@ -55,6 +55,7 @@ import { sendLuckyGiftService } from '../service/serviceLuckyGift.js';
 import { withLuckyEmitOnce } from '../../modules/luckyGift/emitDedupe.js';
 import { withSheetPublicIds } from '../service/roomPublicId.js';
 import { viewerPlayback } from '../service/liveHlsMode.js';
+import { livekitRoomService } from '../service/livekitPresence.js';
 import { withGiftThumbnail } from '../../utils/giftImage.js';
 import { getActiveGiftCatalogPage, GIFT_CATALOG_PAGE_SIZE } from '../../services/giftCatalog.service.js';
 import { isUserRestrictedFast } from '../service/serviceAdmin.js';
@@ -822,7 +823,17 @@ const kickUser = async (req, res) => {
             }
         }
 
-        await kickUserService({ streamId: stream.streamId, targetUserId });
+        const { removedFromSheet } = await kickUserService({ streamId: stream.streamId, targetUserId });
+        if (removedFromSheet) {
+            broadcastToStream(stream.streamId, "user_left_sheet", { userId: targetUserId });
+        }
+        // Their LiveKit token can still publish: take them out of the media room too. They can't get
+        // a new token for 10 min (join and rejoin-token refuse kicked users). Best effort.
+        livekitRoomService.removeParticipant(stream.streamId, targetUserId).catch((err) => {
+            if (!/not found|404/i.test(String(err?.message))) {
+                console.warn(`[Kick] LiveKit removeParticipant failed for ${targetUserId} in ${stream.streamId}: ${err.message}`);
+            }
+        });
 
         const kickerUser = await prisma.user.findUnique({
             where: { id: req.userId },

@@ -23,6 +23,7 @@ import { socketUserId } from '../../socket/socketAuth.js';
 import { sendLuckyGiftService } from './serviceLuckyGift.js';
 import { withLuckyEmitOnce } from '../../modules/luckyGift/emitDedupe.js';
 import { roomPublicId } from './roomPublicId.js';
+import { recordSheetInvite, clearSheetInvite, resolveSheetInviteAccept } from './sheetInvite.js';
 import { client as redisClient } from '../../config/redis.js';
 import { isUserRestrictedFast } from './serviceAdmin.js';
 import { clearHostReturnTimeout } from '../../modules/videoCall/service.js';
@@ -450,6 +451,8 @@ export const setupLiveSockets = (io) => {
                 });
                 const hostName = hostUser ? (`${hostUser.firstName || ""} ${hostUser.lastName || ""}`.trim() || hostUser.username || "Host/Admin") : "Host/Admin";
                 const hostUsername = hostUser ? hostUser.username : "Host/Admin";
+                // accept_sheet_invite honours only an invite stored here (sheetInvite.js).
+                await recordSheetInvite({ streamId, userId: targetUserId, inviterId: userId });
                 ioInstance.to(`user:${targetUserId}`).emit("sheet_invite_received", {
                     streamId,
                     name: hostName,
@@ -465,6 +468,7 @@ export const setupLiveSockets = (io) => {
         // Viewer declines host's invite
         socket.on("decline_sheet_invite", async ({ streamId }) => {
             try {
+                await clearSheetInvite({ streamId, userId });
                 const user = await prisma.user.findUnique({
                     where: { id: userId },
                     select: { username: true, firstName: true, lastName: true, privacyMysteryLive: true, vipSubscriptionActive: true }
@@ -506,18 +510,29 @@ export const setupLiveSockets = (io) => {
                     where: { id: userId },
                     select: { publicId: true, username: true, firstName: true, lastName: true, privacyMysteryLive: true, vipSubscriptionActive: true }
                 });
+                // Only with a real invite, or as ol_app's echo after an approved request (already seated).
+                const decision = await resolveSheetInviteAccept({ streamId, userId });
+                if (decision.action === "REJECT") {
+                    console.warn(`[Socket] accept_sheet_invite without an invite by user ${userId} in stream ${streamId}: refused`);
+                    socket.emit("error", { code: "NO_INVITE", message: "This mic invite has expired. Ask the host to invite you again." });
+                    return;
+                }
+
                 const isStealth = Boolean(user?.privacyMysteryLive && user?.vipSubscriptionActive);
                 const displayUsername = isStealth ? (await getOrCreateSessionAlias(streamId, userId) || "Mystery User") : (user ? (`${user.firstName || ""} ${user.lastName || ""}`.trim() || user.username || "Guest") : "Guest");
-                await addUserToSheetService({ streamId, userId, username: displayUsername });
+                // Already seated: keep the seat as it is (a rewrite would lift a host mute).
+                if (decision.action === "SEAT") {
+                    await addUserToSheetService({ streamId, userId, username: displayUsername });
+                }
                 broadcastToStream(streamId, "user_joined_sheet", {
                     userId: isStealth ? null : userId,
                     publicId: roomPublicId(user),
                     name: displayUsername,
                     username: displayUsername,
-                    isMuted: false,
+                    isMuted: decision.action === "ALREADY_SEATED" ? Boolean(decision.seat?.isMuted) : false,
                     isMystery: isStealth
                 });
-                console.log(`[Socket] User ${userId} accepted sheet invite and joined sheet in stream ${streamId}`);
+                console.log(`[Socket] User ${userId} accept_sheet_invite (${decision.action}) in stream ${streamId}`);
             } catch (err) {
                 console.error("[Socket] accept_sheet_invite failed:", err.message);
             }
