@@ -29,6 +29,7 @@ import { startPartyReconciler } from '../../party/partyReconciler.js';
 import { partyAudience } from '../../party/partyAudience.js';
 import { partyService, partyEnabled, GRACE_TIMER as PARTY_GRACE_TIMER, MUTE_TIMER as PARTY_MUTE_TIMER, ADMIN_TIMER as PARTY_ADMIN_TIMER } from '../../party/partyService.js';
 import { client as redisClient } from '../../config/redis.js';
+import { clientInfoFromSocket, isPartyCapable, partyGateOn, bannerRoomType } from '../../party/partyClient.js';
 import { isUserRestrictedFast } from './serviceAdmin.js';
 import { clearHostReturnTimeout } from '../../modules/videoCall/service.js';
 import { recordStreamHeartbeat, startStreamHeartbeatMonitor, HOST_DISCONNECT_TIMEOUT_MS } from './serviceHeartbeat.js';
@@ -197,6 +198,8 @@ export const setupLiveSockets = (io) => {
         socket.on("join_stream", async ({ streamId }) => {
             socket.join(streamId);
             socket.join(LIVE_ROOMS_ALL); // F17: global announcements reach only sockets in a live room
+            // Party banners go only to app builds with a party screen (partyClient.js).
+            if (isPartyCapable(clientInfoFromSocket(socket))) socket.join(LIVE_ROOMS_PARTY);
             socket.data = socket.data || {};
             socket.data.streamId = streamId;
             socket.data.userId = userId;
@@ -389,6 +392,7 @@ export const setupLiveSockets = (io) => {
         socket.on("leave_stream", async ({ streamId }) => {
             socket.leave(streamId);
             socket.leave(LIVE_ROOMS_ALL);
+            socket.leave(LIVE_ROOMS_PARTY);
             if (socket.data) {
                 delete socket.data.streamId;
             }
@@ -1130,6 +1134,12 @@ export const broadcastToStream = (streamId, eventName, data) => {
  * sockets instead of every connected socket changes nothing for users and skips idle ones.
  */
 export const LIVE_ROOMS_ALL = "live:rooms:all";
+/** The party-capable subset of LIVE_ROOMS_ALL: banners that point at a party room go here only. */
+export const LIVE_ROOMS_PARTY = "live:rooms:party";
+
+/** Room a global event goes to: party banners skip app builds without a party screen. */
+export const globalRoomFor = (data, env = process.env) =>
+    bannerRoomType(data) === "PARTY" && partyGateOn(env) ? LIVE_ROOMS_PARTY : LIVE_ROOMS_ALL;
 
 /** Event names the app listens to; others had no listener and only cost bandwidth (F17). */
 const GLOBAL_EVENTS_WITH_LISTENERS = new Set(["GLOBAL_ANNOUNCEMENT", "GLOBAL_MESSAGE_SENT"]);
@@ -1141,7 +1151,7 @@ export const broadcastGlobalMessage = async (eventName, data) => {
     }
     if (!GLOBAL_EVENTS_WITH_LISTENERS.has(eventName)) return;
     try {
-        ioInstance.to(LIVE_ROOMS_ALL).emit(eventName, data);
+        ioInstance.to(globalRoomFor(data)).emit(eventName, data);
     } catch (err) {
         console.error("Failed to broadcast global message:", err.message);
     }
@@ -1153,6 +1163,7 @@ export const forceLeaveRoom = async (userId, roomName) => {
     for (const s of userSockets) {
         s.leave(roomName);
         s.leave(LIVE_ROOMS_ALL);
+        s.leave(LIVE_ROOMS_PARTY);
         if (s.data) {
             delete s.data.streamId;
         }

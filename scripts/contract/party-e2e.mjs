@@ -65,6 +65,18 @@ const PASSWORD = process.env.CONTRACT_PASSWORD || "ValidPass1!";
 const [HOST_ID, VIEWER_ID, ADMIN_ID, EXTRA_ID] = (process.env.PARTY_E2E_USERS || "34216594,34216589,34216697,34216698").split(",");
 /** Public id of a face-verified female QA user (Normal Host eligible): enables the accrual checks. */
 const FEMALE_ID = process.env.PARTY_E2E_FEMALE || "";
+/**
+ * Optional admin-panel check (needs FEMALE_ID): a command run as `<hook> <streamId> <userId> <ACTION...>` that
+ * calls the ol-node-rest admin party endpoints and prints one `RESULT {json}` line, e.g.
+ * `ssh ol-stag-new node /home/ec2-user/ol-node/_party-admin-e2e.js` (a helper that mints a temp admin session on the box).
+ */
+const ADMIN_HOOK = process.env.PARTY_E2E_ADMIN_HOOK || "";
+const adminHook = async (...args) => {
+    const { exec } = await import("child_process");
+    const out = await new Promise((res) => exec(`${ADMIN_HOOK} ${args.join(" ")}`, { timeout: 90_000 }, (err, stdout) => res(String(stdout || ""))));
+    const line = out.split("\n").find((l) => l.startsWith("RESULT "));
+    return line ? JSON.parse(line.slice(7)) : { error: out.slice(-300) };
+};
 
 const PROD_HOSTS = new Set(["live.offoolive.com", "api.offoolive.com", "offoolive.com"]);
 if ([LIVE, API].some((u) => PROD_HOSTS.has(new URL(u).hostname))) {
@@ -85,10 +97,15 @@ const check = (name, cond, extra = "") => {
 };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const http = async (method, url, { token, body } = {}) => {
+/** The e2e is a party-capable client (release gate, partyClient.js) unless `oldApp` is set. */
+const http = async (method, url, { token, body, oldApp = false } = {}) => {
     const res = await fetch(url, {
         method,
-        headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+        headers: {
+            "content-type": "application/json",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+            ...(oldApp ? { "x-app-version": "1.0.0+19" } : { "x-client-features": "party" }),
+        },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(20000),
     });
@@ -117,7 +134,7 @@ const login = async (publicId) => {
 /** Socket with an event log; `next(event, pred)` waits for a matching event. */
 const connect = (u) =>
     new Promise((resolve, reject) => {
-        const s = io(LIVE, { transports: ["websocket"], auth: { token: u.token, userId: u.userId }, query: { userId: u.userId }, reconnection: false });
+        const s = io(LIVE, { transports: ["websocket"], auth: { token: u.token, userId: u.userId }, query: { userId: u.userId, features: "party" }, reconnection: false });
         s.log = [];
         s.waiters = [];
         s.onAny((event, data) => {
@@ -170,6 +187,8 @@ const run = async () => {
         check("default list hides party rooms", lv.status === 200 && !(lv.json?.data || []).some((s) => s.streamId === sid));
 
         // ---- join ----
+        const jold = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: V.token, body: {}, oldApp: true });
+        check("app build without a party screen gets 426 APP_UPDATE_REQUIRED", jold.status === 426 && jold.json?.code === "APP_UPDATE_REQUIRED" && Boolean(jold.json?.message), `${jold.status} ${JSON.stringify(jold.json)?.slice(0, 160)}`);
         const jv = await http("POST", `${LIVE}/api/live-stream/join/${sid}`, { token: V.token, body: {} });
         check("viewer join 200 webrtc", jv.status === 200 && jv.json.mode === "webrtc", `${jv.status} ${jv.json?.message || ""}`);
         check("viewer token is hidden listener", isListener(grants(jv.json.token)), JSON.stringify(grants(jv.json.token)));
@@ -371,6 +390,16 @@ const run = async () => {
             // completedMinutes floors live+party seconds (capped at requiredMinutes), so it may be 1 above the sum of the floors.
             const parts = (b1?.liveMinutes ?? 0) + (b1?.partySeatMinutes ?? 0);
             check("completedMinutes includes party minutes", b1 && (b1.completedMinutes === b1.requiredMinutes || b1.completedMinutes - parts <= 1) && b1.completedMinutes >= Math.min(parts, b1.requiredMinutes), JSON.stringify(b1));
+            if (ADMIN_HOOK) {
+                const a = await adminHook(sid, F.userId, "MUTE", "UNMUTE");
+                check("admin GET party: 12 seats with seat state", a?.get?.status === 200 && a.get.seats === 12 && a.get.hasSeatState === true, JSON.stringify(a?.get));
+                check("admin view: female counting on a timed seat", a?.get?.target?.timed === true && a.get.target.counting === true && a.get.target.partySecondsToday > 0, JSON.stringify(a?.get?.target));
+                check("admin seat-action on an unseated user is refused", a?.notSeated?.status === 400, JSON.stringify(a?.notSeated));
+                const [m, u] = a?.steps || [];
+                check("admin MUTE queued and applied by Live-server", m?.postStatus === 200 && m.hostMuted === true, JSON.stringify(m));
+                check("admin UNMUTE applied", u?.postStatus === 200 && u.hostMuted === false, JSON.stringify(u));
+                check("admin seat actions audited", a?.auditRows === 2, String(a?.auditRows));
+            }
             const mu = await sf.ack("party_self_mute", { streamId: sid, muted: true });
             check("female self-mutes", mu.success === true, JSON.stringify(mu));
             await wait(3000);
@@ -378,7 +407,15 @@ const run = async () => {
             await wait(35_000); // two ticks while muted: nothing may grow
             const b3 = await basic();
             check("muted time doesn't count", b3?.partySeatMinutes === b2?.partySeatMinutes, JSON.stringify({ b2: b2?.partySeatMinutes, b3: b3?.partySeatMinutes }));
-            await sf.ack("party_leave_seat", { streamId: sid });
+            if (ADMIN_HOOK) {
+                const r = await adminHook(sid, F.userId, "REMOVE");
+                const st = r?.steps?.[0];
+                check("admin REMOVE frees the seat", st?.postStatus === 200 && st.seated === false, JSON.stringify(st));
+                const ev = await sf.next("party_unseated", (d) => d?.streamId === sid, 3000);
+                check("removed user gets party_unseated", Boolean(ev), JSON.stringify(sf.log.slice(-4).map((e) => e.event)));
+            } else {
+                await sf.ack("party_leave_seat", { streamId: sid });
+            }
             sf.disconnect();
             console.log(`  info accrual stream=${sid} female=${F.userId} male=${V.userId} host=${H.userId}`);
         }

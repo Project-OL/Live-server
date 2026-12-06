@@ -60,6 +60,7 @@ import { viewerPlayback } from '../service/liveHlsMode.js';
 import { livekitRoomService } from '../service/livekitPresence.js';
 import { partyService, PARTY_ROOM_TYPE, VIDEO_ROOM_TYPE } from '../../party/partyService.js';
 import { validateGiftTargets, sendGiftToTargets, classifyGiftError } from '../../party/partyGifts.js';
+import { clientInfoFromReq, isPartyCapable, APP_UPDATE_REQUIRED, APP_UPDATE_MESSAGE } from '../../party/partyClient.js';
 import { withGiftThumbnail } from '../../utils/giftImage.js';
 import { getActiveGiftCatalogPage, GIFT_CATALOG_PAGE_SIZE } from '../../services/giftCatalog.service.js';
 import { isUserRestrictedFast } from '../service/serviceAdmin.js';
@@ -305,6 +306,12 @@ const joinLiveStream = async (req, res) => {
 
         const { username, isStealth } = userPrivacy;
         const isParty = stream.roomType === PARTY_ROOM_TYPE;
+
+        // Release gate: app builds without a party screen would open it as a black video room.
+        if (isParty && req.userId !== stream.userId && !isPartyCapable(clientInfoFromReq(req))) {
+            joinFailed(426, APP_UPDATE_REQUIRED, 'Party room needs a newer app', stream.streamId);
+            return res.status(426).json({ success: false, code: APP_UPDATE_REQUIRED, message: APP_UPDATE_MESSAGE });
+        }
 
         // Ops-only safety valve for the single SFU (unset = unlimited). Rejoins and the host always pass.
         const maxListeners = Number(process.env.PARTY_MAX_LISTENERS || 0);
