@@ -27,7 +27,7 @@ import { recordSheetInvite, clearSheetInvite, resolveSheetInviteAccept } from '.
 import { attachPartySocket } from '../../party/partySocket.js';
 import { startPartyReconciler } from '../../party/partyReconciler.js';
 import { partyAudience } from '../../party/partyAudience.js';
-import { partyService, partyEnabled, GRACE_TIMER as PARTY_GRACE_TIMER, MUTE_TIMER as PARTY_MUTE_TIMER } from '../../party/partyService.js';
+import { partyService, partyEnabled, GRACE_TIMER as PARTY_GRACE_TIMER, MUTE_TIMER as PARTY_MUTE_TIMER, ADMIN_TIMER as PARTY_ADMIN_TIMER } from '../../party/partyService.js';
 import { client as redisClient } from '../../config/redis.js';
 import { isUserRestrictedFast } from './serviceAdmin.js';
 import { clearHostReturnTimeout } from '../../modules/videoCall/service.js';
@@ -139,6 +139,8 @@ registerDurableHandler(SHEET_UNMUTE_TIMER, async (key) => {
 // mute lifts after 30 minutes. Keys are "<streamId>:<userId>".
 registerDurableHandler(PARTY_GRACE_TIMER, (key, payload) => partyService.onGraceTimer(key, payload));
 registerDurableHandler(PARTY_MUTE_TIMER, (key) => partyService.onMuteTimer(key));
+// Admin panel seat actions queued by ol-node-rest (remove from seat / mute / unmute).
+registerDurableHandler(PARTY_ADMIN_TIMER, (key, payload) => partyService.onAdminAction(key, payload));
 
 const checkUserRestriction = async (userId, type) => {
     try {

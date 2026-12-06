@@ -7,7 +7,10 @@ import { fakeRedis } from "./fakeRedis.testutil.js";
 import { createPartyAccrual } from "./partyAccrual.js";
 
 const fakeAccrual = (redis, now) =>
-    createPartyAccrual({ redis, now, log: quiet, isVerifiedFemale: async () => true, writeSegment: async () => true });
+    createPartyAccrual({
+        redis, now, log: quiet, isVerifiedFemale: async () => true, writeSegment: async () => true,
+        notify: async () => { }, dailySeconds: async () => 0,
+    });
 
 const SID = "room1";
 const HOST = "host";
@@ -72,6 +75,32 @@ test("request → approve: permission granted, snapshot to the room, queue to st
     assert.equal(snap.seats[1].userId, "a");
     assert.equal(snap.seats[1].timed, true);
     assert.equal(snap.seats[0].isHost, true);
+});
+
+test("admin panel actions (party_admin deadline): remove, mute, unmute; never the host", async () => {
+    const t = setup();
+    await t.svc.startParty(SID, HOST);
+    await join(t, "a");
+    await t.svc.runUserAction(SID, "a", { type: "REQUEST" });
+    await t.svc.runUserAction(SID, HOST, { type: "APPROVE", targetId: "a" });
+    t.reset();
+
+    const m = await t.svc.onAdminAction("k", { streamId: SID, targetUserId: "a", action: "MUTE", adminId: "adm1" });
+    assert.equal(m.ok, true);
+    assert.deepEqual(t.calls.perms, [{ uid: "a", speaker: false }], "mute revokes the mic in LiveKit");
+    assert.equal((await t.svc.roomView(SID, HOST)).seats[1].hostMuted, true);
+    assert.equal((await t.svc.onAdminAction("k", { streamId: SID, targetUserId: "a", action: "UNMUTE" })).ok, true);
+    assert.equal((await t.svc.roomView(SID, HOST)).seats[1].hostMuted, false);
+
+    t.reset();
+    const r = await t.svc.onAdminAction("k", { streamId: SID, targetUserId: "a", action: "REMOVE" });
+    assert.equal(r.ok, true);
+    assert.ok(t.calls.user.some((c) => c.uid === "a" && c.event === "party_unseated" && c.data.reason === "REMOVED"));
+    assert.equal((await t.svc.roomView(SID, HOST)).seats[1].empty, true);
+
+    assert.equal((await t.svc.onAdminAction("k", { streamId: SID, targetUserId: HOST, action: "REMOVE" })).ok, false, "seat 1 stays");
+    assert.equal(await t.svc.onAdminAction("k", { streamId: SID, targetUserId: "a", action: "DANCE" }), null);
+    assert.equal(await t.svc.onAdminAction("k", null), null);
 });
 
 test("approve of a user who already left the room drops the request", async () => {

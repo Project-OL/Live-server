@@ -266,7 +266,18 @@ const run = async () => {
         // ---- multi-target gifts (phase 3): V on seat 7, X on seat 2; the host sends ----
         const gr = await http("GET", `${LIVE}/api/live-stream/gifts`, { token: H.token });
         const gift = (gr.json?.data || gr.json?.gifts || []).flatMap((x) => x.gifts || [x])
-            .filter((g) => g.coinCost && !g.isLucky && g.isActive !== false).sort((a, b) => a.coinCost - b.coinCost)[0];
+            // Same lucky rule as the server (flag OR category "lucky"); VIP-only gifts need a VIP sender.
+            .filter((g) => g.coinCost && g.isActive !== false && !g.vip_only && !g.isLucky
+                && !["lucky"].includes(String(g.gift_categories?.name || "").toLowerCase())
+                && !["lucky"].includes(String(g.gift_categories?.slug || "").toLowerCase()))
+            .sort((a, b) => a.coinCost - b.coinCost)[0];
+        check("found a plain (non-lucky) gift", Boolean(gift), JSON.stringify(gift)?.slice(0, 100));
+        // A lucky gift to several seats is refused (pool math is per send).
+        const lucky = (gr.json?.data || []).find((g) => g.isLucky || String(g.gift_categories?.name || "").toLowerCase() === "lucky");
+        if (lucky) {
+            const lk = await http("POST", `${LIVE}/api/live-stream/${sid}/send-gift`, { token: H.token, body: { giftId: lucky.id, targetUserIds: [V.userId, X.userId] } });
+            check("lucky gift to 2 seats refused (LUCKY_SINGLE_TARGET)", lk.status === 400 && lk.json?.code === "LUCKY_SINGLE_TARGET", JSON.stringify(lk.json));
+        }
         const balance = async (u) => (await http("GET", `${LIVE}/api/live-stream/wallet/balance`, { token: u.token })).json?.balance;
         const giftTo = (u, targetUserIds, clientTxId) =>
             http("POST", `${LIVE}/api/live-stream/${sid}/send-gift`, { token: u.token, body: { giftId: gift.id, targetUserIds, ...(clientTxId ? { clientTxId } : {}) } });
