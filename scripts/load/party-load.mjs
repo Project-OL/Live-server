@@ -15,17 +15,17 @@ import path from "path";
 import fs from "fs";
 import { pathToFileURL } from "url";
 
-const lsReq = createRequire(path.join(process.env.LS_NM, "package.json"));
-const { io } = lsReq("socket.io-client");
-const jwt = lsReq("jsonwebtoken");
-const rtcReq = createRequire(path.join(process.env.RTC_NM, "package.json"));
-const rtc = await import(pathToFileURL(rtcReq.resolve("@livekit/rtc-node")).href);
-
 const LIVE = process.env.LIVE || "http://127.0.0.1:4101";
 const LK_URL = process.env.LK_URL || "ws://127.0.0.1:7880";
 for (const u of [LIVE, LK_URL]) {
     if (!["127.0.0.1", "localhost"].includes(new URL(u).hostname)) { console.error(`Refusing to load-test a non-local host: ${u}`); process.exit(2); }
 }
+const lsReq = createRequire(path.resolve(process.env.LS_NM || "node_modules", "package.json"));
+const { io } = lsReq("socket.io-client");
+const jwt = lsReq("jsonwebtoken");
+const rtcReq = createRequire(path.resolve(process.env.RTC_NM, "package.json"));
+const rtc = await import(pathToFileURL(rtcReq.resolve("@livekit/rtc-node")).href);
+
 const N = Number(process.env.LISTENERS || 2089);
 const RTC_N = Number(process.env.RTC_LISTENERS || 150);
 const CONC = Number(process.env.CONCURRENCY || 100);
