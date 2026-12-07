@@ -114,7 +114,9 @@ const syncAndGetActiveViewerIds = async (streamId) => {
                     }
                 }
 
-                const missingIds = socketUserIds.filter(id => !activeUserIds.includes(id));
+                // Set lookup: includes() here was O(viewers²) per join (~4M compares at 2,000 viewers).
+                const activeSet = new Set(activeUserIds);
+                const missingIds = socketUserIds.filter(id => !activeSet.has(id));
                 if (missingIds.length > 0 && redisClient.isOpen) {
                     await redisClient.sAdd(`stream:active:${streamId}`, missingIds);
                     activeUserIds = [...activeUserIds, ...missingIds];
@@ -126,6 +128,27 @@ const syncAndGetActiveViewerIds = async (streamId) => {
     }
 
     return activeUserIds;
+};
+
+/**
+ * Party rooms: one sorted audience list per room per node, shared for PARTY_AUDIENCE_LIST_TTL_MS (default 2 s).
+ * Building it reads and sorts a card for every listener; doing that on every join / detail / audience page made
+ * concurrent joins into a 2,000-listener room block the event loop for seconds (load test 2026-12-07). One build
+ * at a time per room (single-flight); listeners see joins within the TTL plus the batched `party_audience`.
+ */
+const AUDIENCE_LIST_TTL_MS = Math.max(0, Number(process.env.PARTY_AUDIENCE_LIST_TTL_MS ?? 2000));
+const audienceLists = new Map(); // streamId -> { at, promise }
+export const sortedPartyAudience = (stream) => {
+    const sid = stream.streamId;
+    const at = Date.now();
+    const hit = audienceLists.get(sid);
+    if (hit && at - hit.at < AUDIENCE_LIST_TTL_MS) return hit.promise;
+    for (const [k, v] of audienceLists) if (at - v.at >= AUDIENCE_LIST_TTL_MS) audienceLists.delete(k);
+    const promise = syncAndGetActiveViewerIds(sid)
+        .then((viewerIds) => sortRoomViewersService({ hostUserId: stream.userId, streamId: sid, viewerIds }));
+    audienceLists.set(sid, { at, promise });
+    promise.catch(() => { if (audienceLists.get(sid)?.promise === promise) audienceLists.delete(sid); });
+    return promise;
 };
 
 /** Client context the app sends with go-live / join, kept on failure events. */
@@ -331,23 +354,27 @@ const joinLiveStream = async (req, res) => {
             // Party: the role comes from the seats (listener / speaker / host), never from the app.
             isParty ? partyService.token(stream.streamId, req.userId) : generateStreamViewerToken(stream.streamId, req.userId),
             joinStreamService({ streamId: stream.streamId, userId: req.userId }),
-            syncAndGetActiveViewerIds(stream.streamId),
+            isParty ? Promise.resolve([]) : syncAndGetActiveViewerIds(stream.streamId),
             getHostProfileService({ hostUserId: stream.userId }),
             getMicPermissionService({ streamId: stream.streamId }),
             getChatPermissionService({ streamId: stream.streamId })
         ]);
 
-        if (!isStealth && req.userId !== stream.userId && !viewerIds.includes(req.userId)) {
+        if (!isParty && !isStealth && req.userId !== stream.userId && !viewerIds.includes(req.userId)) {
             viewerIds.push(req.userId);
         }
 
-        const viewers = await sortRoomViewersService({
-            hostUserId: stream.userId,
-            streamId: stream.streamId,
-            viewerIds
-        });
+        // Party: the shared per-room list (may be up to the TTL old); the joiner is counted even if not in it yet.
+        const viewers = isParty
+            ? await sortedPartyAudience(stream)
+            : await sortRoomViewersService({
+                hostUserId: stream.userId,
+                streamId: stream.streamId,
+                viewerIds
+            });
 
-        const finalViewerCount = viewers.length;
+        const joinerMissing = isParty && !isStealth && req.userId !== stream.userId && !viewers.some((v) => v.id === req.userId);
+        const finalViewerCount = viewers.length + (joinerMissing ? 1 : 0);
         const cdnDomain = process.env.CDN_DOMAIN;
 
         // HLS for 51+ only with LIVE_HLS_SWITCH=on (the shipped app can't play it; see liveHlsMode.js).
@@ -593,8 +620,9 @@ const getLiveStream = async (req, res) => {
             return res.status(404).json({ success: false, message: "Stream not found" });
         }
 
+        const isPartyRoom = stream.roomType === PARTY_ROOM_TYPE;
         const [viewerIds, host, password, sheetUsers, micPermissionRequired, chatPermissionMode] = await Promise.all([
-            syncAndGetActiveViewerIds(stream.streamId),
+            isPartyRoom ? Promise.resolve([]) : syncAndGetActiveViewerIds(stream.streamId),
             getHostProfileService({ hostUserId: stream.userId }),
             getStreamPasswordService({ streamId: stream.streamId }),
             // publicId lets the app's seat user card open a DM.
@@ -606,11 +634,13 @@ const getLiveStream = async (req, res) => {
 
         const isPasswordProtected = !!password;
 
-        const viewers = await sortRoomViewersService({
-            hostUserId: stream.userId,
-            streamId: stream.streamId,
-            viewerIds
-        });
+        const viewers = isPartyRoom
+            ? await sortedPartyAudience(stream)
+            : await sortRoomViewersService({
+                hostUserId: stream.userId,
+                streamId: stream.streamId,
+                viewerIds
+            });
 
         const streamData = {
             ...stream,
@@ -675,8 +705,9 @@ const getAudience = async (req, res) => {
         }
         const cursor = Math.max(0, Number.parseInt(req.query.cursor, 10) || 0);
         const limit = Math.min(AUDIENCE_PAGE_MAX, Math.max(1, Number.parseInt(req.query.limit, 10) || AUDIENCE_PAGE_DEFAULT));
-        const viewerIds = await syncAndGetActiveViewerIds(stream.streamId);
-        const viewers = await sortRoomViewersService({ hostUserId: stream.userId, streamId: stream.streamId, viewerIds });
+        const viewers = stream.roomType === PARTY_ROOM_TYPE
+            ? await sortedPartyAudience(stream)
+            : await sortRoomViewersService({ hostUserId: stream.userId, streamId: stream.streamId, viewerIds: await syncAndGetActiveViewerIds(stream.streamId) });
         const page = viewers.slice(cursor, cursor + limit);
         const next = cursor + page.length;
         return res.json({

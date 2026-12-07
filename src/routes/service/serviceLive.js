@@ -1051,8 +1051,9 @@ export const addUserToSheetService = async ({ streamId, userId, username }) => {
     }));
 };
 
+/** @returns {Promise<number>} 1 when the user was on the sheet. */
 export const removeUserFromSheetService = async ({ streamId, userId }) => {
-    await redisClient.hDel(`stream:sheet:${streamId}`, userId);
+    return Number(await redisClient.hDel(`stream:sheet:${streamId}`, userId)) || 0;
 };
 
 export const toggleUserSheetMuteService = async ({ streamId, userId, muteState, mutedByHost }) => {
