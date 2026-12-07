@@ -131,24 +131,31 @@ const syncAndGetActiveViewerIds = async (streamId) => {
 };
 
 /**
- * Party rooms: one sorted audience list per room per node, shared for PARTY_AUDIENCE_LIST_TTL_MS (default 2 s).
- * Building it reads and sorts a card for every listener; doing that on every join / detail / audience page made
- * concurrent joins into a 2,000-listener room block the event loop for seconds (load test 2026-12-07). One build
- * at a time per room (single-flight); listeners see joins within the TTL plus the batched `party_audience`.
+ * Party rooms: one sorted audience list per room per node. Building it reads and sorts a card for every listener;
+ * doing that on every join / detail / audience page made concurrent joins into a 2,000-listener room block the event
+ * loop for seconds (load test 2026-12-07). So:
+ *   - concurrent callers share one in-flight build (single-flight), and
+ *   - rooms with >= PARTY_AUDIENCE_CACHE_MIN listeners (default 200) reuse a finished list for
+ *     PARTY_AUDIENCE_LIST_TTL_MS (default 2 s). Smaller rooms are cheap to rebuild and stay exact.
  */
 const AUDIENCE_LIST_TTL_MS = Math.max(0, Number(process.env.PARTY_AUDIENCE_LIST_TTL_MS ?? 2000));
-const audienceLists = new Map(); // streamId -> { at, promise }
+const AUDIENCE_CACHE_MIN = Math.max(0, Number(process.env.PARTY_AUDIENCE_CACHE_MIN ?? 200));
+const audienceLists = new Map(); // streamId -> { at, promise, size (null while building) }
 export const sortedPartyAudience = (stream) => {
     const sid = stream.streamId;
     const at = Date.now();
     const hit = audienceLists.get(sid);
-    if (hit && at - hit.at < AUDIENCE_LIST_TTL_MS) return hit.promise;
-    for (const [k, v] of audienceLists) if (at - v.at >= AUDIENCE_LIST_TTL_MS) audienceLists.delete(k);
-    const promise = syncAndGetActiveViewerIds(sid)
+    if (hit && (hit.size === null || (hit.size >= AUDIENCE_CACHE_MIN && at - hit.at < AUDIENCE_LIST_TTL_MS))) return hit.promise;
+    for (const [k, v] of audienceLists) if (v.size !== null && at - v.at >= AUDIENCE_LIST_TTL_MS) audienceLists.delete(k);
+    const entry = { at, size: null };
+    entry.promise = syncAndGetActiveViewerIds(sid)
         .then((viewerIds) => sortRoomViewersService({ hostUserId: stream.userId, streamId: sid, viewerIds }));
-    audienceLists.set(sid, { at, promise });
-    promise.catch(() => { if (audienceLists.get(sid)?.promise === promise) audienceLists.delete(sid); });
-    return promise;
+    entry.promise.then(
+        (list) => { entry.size = list.length; },
+        () => { if (audienceLists.get(sid) === entry) audienceLists.delete(sid); }
+    );
+    audienceLists.set(sid, entry);
+    return entry.promise;
 };
 
 /** Client context the app sends with go-live / join, kept on failure events. */
