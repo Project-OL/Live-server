@@ -402,8 +402,10 @@ export const setupLiveSockets = (io) => {
             if (partySid) partyAudience.noteChange(partySid).catch(() => { });
             if (userId) {
                 try {
-                    await removeUserFromSheetService({ streamId, userId });
-                    broadcastToStream(streamId, "user_left_sheet", { userId });
+                    // Only when they were on the sheet: every leave used to broadcast to the whole room.
+                    if (await removeUserFromSheetService({ streamId, userId })) {
+                        broadcastToStream(streamId, "user_left_sheet", { userId });
+                    }
                 } catch (err) {
                     console.error("[Socket] Remove from sheet on leave_stream failed:", err.message);
                 }
@@ -451,8 +453,9 @@ export const setupLiveSockets = (io) => {
                 }
 
                 try {
-                    await removeUserFromSheetService({ streamId, userId });
-                    broadcastToStream(streamId, "user_left_sheet", { userId });
+                    if (await removeUserFromSheetService({ streamId, userId })) {
+                        broadcastToStream(streamId, "user_left_sheet", { userId });
+                    }
                 } catch (sheetErr) {
                     // Ignore if not on sheet
                 }
