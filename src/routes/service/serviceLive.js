@@ -7,6 +7,7 @@ import dotenv from 'dotenv';
 import { isUserRestrictedFast } from './serviceAdmin.js';
 import { LevelType } from '@prisma/client';
 import { callLedger, toLocalError } from '../../services/ledgerClient.js';
+import { notifyStreamEnded } from '../../services/hostInvitationSignal.js';
 import { publishLiveStatus } from '../../services/liveHostStatus.service.js';
 import { notifyStreamStarted } from '../../services/liveOpenAlert.service.js';
 import { moderateImage, uploadFlaggedFrameToS3 } from '../../modules/videoCall/aws.service.js';
@@ -454,6 +455,8 @@ export const endLiveStreamService = async ({
     });
 
     console.log(`[Live Stream END] ✅ Ended successfully. reason=${reason} dbId=${stream.id} streamId=${stream.streamId} userId=${userId} grossDurationSeconds=${grossDurationSeconds} effectiveDurationSeconds=${effectiveDurationSeconds}`);
+    // Host Invitation Bonus: live hours changed; fire-and-forget, never throws or delays the end.
+    notifyStreamEnded(stream.userId, stream.streamId);
 
     if (redisClient.isOpen) {
         await clearLiveStreamRedisKeys({
@@ -1738,6 +1741,7 @@ export const verifyStreamFrameService = async ({ id, base64Image }) => {
             });
 
             console.log(`[Live Stream END] ✅ Ended successfully. reason=AI_MODERATION_NUDITY_BLOCK dbId=${id} streamId=${stream.streamId} userId=${stream.userId} grossDurationSeconds=${grossDurationSeconds} effectiveDurationSeconds=${effectiveDurationSeconds}`);
+            notifyStreamEnded(stream.userId, stream.streamId); // Host Invitation Bonus (fire-and-forget)
 
             // 4. Batch sync chats from Redis to PostgreSQL (the viewer write to the nonexistent
             //    `StreamViewer` table was removed, LIVE-51).
