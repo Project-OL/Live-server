@@ -8,6 +8,7 @@ import { getActiveGiftCatalogPage, GIFT_CATALOG_PAGE_SIZE } from "../../services
 import { rejectNotOwner } from "../../utils/ownershipCheck.js";
 import { recordLivekitEvent, webhookMode } from "../../services/livekitEvents.service.js";
 import { handleLivekitNetworkEvent } from "../../services/networkNotice.service.js";
+import { clientMessage } from "../../utils/clientError.js";
 
 // SEC-07: LiveKit signs every webhook with the API key/secret (Authorization header).
 const webhookReceiver = new WebhookReceiver(
@@ -24,7 +25,7 @@ export const initiateCall = async (req, res) => {
         });
         return res.status(200).json({ success: true, message: "Call initiated", data: session });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -34,7 +35,7 @@ export const acceptCall = async (req, res) => {
         const data = await videoCallService.acceptCall(body.sessionId, req.userId);
         return res.status(200).json({ success: true, message: "Call accepted", data });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -44,7 +45,7 @@ export const rejectCall = async (req, res) => {
         const data = await videoCallService.rejectCall(body.sessionId, req.userId);
         return res.status(200).json({ success: true, message: "Call rejected", data });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -54,7 +55,7 @@ export const endCall = async (req, res) => {
         const session = await videoCallService.endCall(body.sessionId, req.userId, body.reason);
         return res.status(200).json({ success: true, message: "Call ended", data: session });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -72,7 +73,7 @@ export const getStatus = async (req, res) => {
         }
         return res.status(200).json({ success: true, data: session });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -86,7 +87,7 @@ export const getCallSettings = async (req, res) => {
         });
         return res.status(200).json({ success: true, data });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -105,7 +106,7 @@ export const heartbeat = async (req, res) => {
         videoCallService.recordHeartbeat(body.sessionId, req.userId);
         return res.status(200).json({ success: true, message: "Heartbeat received" });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -206,7 +207,7 @@ export const getTestUsers = async (req, res) => {
             users: mappedUsers
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -224,7 +225,7 @@ export const resetActiveCalls = async (req, res) => {
         });
         return res.status(200).json({ success: true, message: "All active call sessions have been reset to ENDED." });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -246,7 +247,7 @@ export const verifyFrame = async (req, res) => {
         const result = await videoCallService.verifyCallFrame(sessionId, image);
         return res.status(200).json({ success: true, result });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -313,7 +314,7 @@ export const translateText = async (req, res) => {
             data: result
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -335,6 +336,6 @@ export const getGifts = async (req, res) => {
             }
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: clientMessage(error) });
     }
 };

@@ -9,6 +9,7 @@ import {
   VALID_RESTRICTION_TYPES
 } from '../service/serviceAdmin.js';
 import { listLiveFailures } from '../../services/liveFailureLog.service.js';
+import { clientMessage } from '../../utils/clientError.js';
 
 const router = express.Router();
 
@@ -53,7 +54,7 @@ export const applyUserRestriction = async (req, res, next) => {
   } catch (err) {
     return res.status(err.statusCode || 400).json({
       success: false,
-      message: err.message || 'Failed to apply restriction',
+      message: clientMessage(err, 'Failed to apply restriction'),
       ...(err.code && { code: err.code })
     });
   }
@@ -76,7 +77,7 @@ export const getUserRestrictions = async (req, res, next) => {
   } catch (err) {
     return res.status(500).json({
       success: false,
-      message: err.message || 'Failed to fetch restrictions'
+      message: clientMessage(err, 'Failed to fetch restrictions')
     });
   }
 };
@@ -107,7 +108,7 @@ export const clearUserRestrictionById = async (req, res, next) => {
   } catch (err) {
     return res.status(500).json({
       success: false,
-      message: err.message || 'Failed to clear restriction'
+      message: clientMessage(err, 'Failed to clear restriction')
     });
   }
 };
@@ -139,7 +140,7 @@ export const clearUserRestrictionByType = async (req, res, next) => {
   } catch (err) {
     return res.status(500).json({
       success: false,
-      message: err.message || 'Failed to clear restriction by type'
+      message: clientMessage(err, 'Failed to clear restriction by type')
     });
   }
 };
@@ -165,7 +166,7 @@ export const getMyRestrictions = async (req, res, next) => {
   } catch (err) {
     return res.status(500).json({
       success: false,
-      message: err.message || 'Failed to fetch active restrictions'
+      message: clientMessage(err, 'Failed to fetch active restrictions')
     });
   }
 };
@@ -190,7 +191,7 @@ export const getLiveFailures = async (req, res) => {
   } catch (err) {
     return res.status(500).json({
       success: false,
-      message: err.message || 'Failed to load live failures'
+      message: clientMessage(err, 'Failed to load live failures')
     });
   }
 };

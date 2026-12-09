@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { clientMessage } from '../utils/clientError.js';
 
 /**
  * Party "send to several seats" gifts: POST /:id/send-gift with `targetUserIds[]`.
@@ -43,7 +44,8 @@ export const classifyGiftError = (error) => {
     if (msg.includes('Insufficient coin')) return { status: 402, code: 'INSUFFICIENT_COINS', message: msg };
     if (msg.includes('frozen')) return { status: 403, code: 'PERSONAL_COINS_FROZEN', message: msg };
     if (error?.code === 'P2002') return { status: 409, code: 'IDEM_CONFLICT', message: 'Duplicate gift send (already processed)' };
-    return { status: 400, code: null, message: msg };
+    // Same 400 as before; only an internal failure's text (DB/network) is swapped for a generic one.
+    return { status: 400, code: null, message: clientMessage(error, 'Failed to send gift') };
 };
 
 /**

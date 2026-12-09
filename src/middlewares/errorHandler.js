@@ -1,3 +1,5 @@
+import { clientMessage } from "../utils/clientError.js";
+
 export class AppError extends Error {
   constructor(statusCode, message, code, details) {
     super(message);
@@ -28,7 +30,7 @@ export const errorHandler = (err, req, res, next) => {
   const safeMessage =
     statusCode >= 500 && process.env.NODE_ENV === "production"
       ? "Internal Server Error"
-      : err.message ?? "Internal Server Error";
+      : clientMessage(err, "Internal Server Error");
 
   console.error(err);
 

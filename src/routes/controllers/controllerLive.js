@@ -83,6 +83,7 @@ import {
     readCoinBalanceCacheForDisplay,
     writeCoinBalanceCache
 } from '../../services/walletBalance.service.js';
+import { clientMessage } from '../../utils/clientError.js';
 
 const router = express.Router();
 
@@ -220,12 +221,12 @@ const fastGoLiveStream = async (req, res) => {
             userId: req.userId,
             status: 400,
             code: error.isJoi ? 'VALIDATION' : 'GO_LIVE_ERROR',
-            message: error.message,
+            message: clientMessage(error),
             meta: clientMeta(req)
         });
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -281,7 +282,7 @@ const endLiveStream = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -442,7 +443,7 @@ const joinLiveStream = async (req, res) => {
         joinFailed(400, 'JOIN_ERROR', error.message);
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -483,7 +484,7 @@ const leaveLiveStream = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -615,7 +616,7 @@ const getLiveStreams = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -691,7 +692,7 @@ const getLiveStream = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -725,7 +726,7 @@ const getAudience = async (req, res) => {
             nextCursor: next < viewers.length ? next : null
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -778,7 +779,7 @@ const sendMessage = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -804,7 +805,7 @@ const getMessages = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -878,7 +879,7 @@ const toggleAdminStatus = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -1013,7 +1014,7 @@ const kickUser = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -1041,7 +1042,7 @@ const setRoomPassword = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -1086,7 +1087,7 @@ const setChatPermission = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -1109,7 +1110,7 @@ const getGifts = async (req, res) => {
             }
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1376,7 +1377,7 @@ const sendGlobalMessage = async (req, res) => {
             }
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1400,7 +1401,7 @@ const getWalletBalance = async (req, res) => {
             balance: Number(coins)
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message });
+        return res.status(500).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1460,7 +1461,7 @@ const followUser = async (req, res) => {
             data: result
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1484,7 +1485,7 @@ const unfollowUser = async (req, res) => {
             message: "Unfollowed successfully"
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1500,7 +1501,7 @@ const checkFollowStatus = async (req, res) => {
             isFollowing: result.isFollowing
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1527,7 +1528,7 @@ const verifyStreamFrame = async (req, res) => {
         });
     } catch (error) {
         console.error("[Stream Moderation Controller] Error:", error);
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1542,7 +1543,7 @@ const getMyLivePhoto = async (req, res) => {
             imageUrl: livePhoto?.imageUrl || null
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1552,7 +1553,7 @@ const getGiftGalleryTargets = async (req, res) => {
         const data = await getGiftGalleryTargetsService(hostId);
         return res.json({ success: true, data });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1571,7 +1572,7 @@ const reportFakeLive = async (req, res) => {
         return res.status(200).json(result);
     } catch (error) {
         console.error("[Report Fake Live Controller] Error:", error);
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1580,7 +1581,7 @@ const getUserEffectSettings = async (req, res) => {
         const data = await getUserEffectSettingsService(req.userId);
         return res.status(200).json({ success: true, data });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1593,7 +1594,7 @@ const updateUserEffectSettings = async (req, res) => {
             data
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1617,7 +1618,7 @@ const getFansRanking = async (req, res) => {
             ...data
         });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
@@ -1678,7 +1679,7 @@ const sendLuckyGift = async (req, res) => {
         console.error("[LuckyGift Controller] Error:", error.message);
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -1702,7 +1703,7 @@ const getHostStats = async (req, res) => {
     } catch (error) {
         return res.status(400).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -1725,7 +1726,7 @@ const streamHeartbeat = async (req, res) => {
     } catch (error) {
         return res.status(500).json({
             success: false,
-            message: error.message
+            message: clientMessage(error)
         });
     }
 };
@@ -1831,7 +1832,7 @@ const getRejoinToken = async (req, res) => {
         }
         return res.json({ success: true, token: result.token, role: result.role, streamId: result.streamId, id: result.id });
     } catch (error) {
-        return res.status(400).json({ success: false, message: error.message });
+        return res.status(400).json({ success: false, message: clientMessage(error) });
     }
 };
 
