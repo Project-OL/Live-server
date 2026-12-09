@@ -42,6 +42,7 @@ import {
     scheduleDurable,
     cancelDurable
 } from '../../services/cluster.service.js';
+import { clientMessage } from '../../utils/clientError.js';
 
 
 let ioInstance = null;
@@ -996,7 +997,7 @@ export const setupLiveSockets = (io) => {
                 }
             } catch (err) {
                 console.error("[Socket] send_gift failed:", err.message);
-                socket.emit("error", { message: err.message });
+                socket.emit("error", { message: clientMessage(err) });
             }
         });
 
@@ -1115,7 +1116,7 @@ export const setupLiveSockets = (io) => {
                 console.log(`[Socket] Lucky Gift sent successfully by ${userId} (${displaySenderName}) in stream ${streamId}`);
             } catch (err) {
                 console.error("[Socket] send_lucky_gift failed:", err.message);
-                socket.emit("error", { message: err.message });
+                socket.emit("error", { message: clientMessage(err) });
             }
         });
     });
