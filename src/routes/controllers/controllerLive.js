@@ -57,6 +57,7 @@ import { sendLuckyGiftService } from '../service/serviceLuckyGift.js';
 import { withLuckyEmitOnce } from '../../modules/luckyGift/emitDedupe.js';
 import { withSheetPublicIds } from '../service/roomPublicId.js';
 import { viewerPlayback } from '../service/liveHlsMode.js';
+import { awayStreamIds } from '../service/hostAway.js';
 import { livekitRoomService } from '../service/livekitPresence.js';
 import { partyService, PARTY_ROOM_TYPE, VIDEO_ROOM_TYPE } from '../../party/partyService.js';
 import { validateGiftTargets, sendGiftToTargets, classifyGiftError } from '../../party/partyGifts.js';
@@ -513,7 +514,7 @@ const getLiveStreams = async (req, res) => {
             }
         }
 
-        const { streams, total, page: currentPage, limit: currentLimit, totalPages } = await getLiveStreamsService({
+        const { streams: listed, total, page: currentPage, limit: currentLimit, totalPages } = await getLiveStreamsService({
             page,
             limit,
             country,
@@ -526,6 +527,10 @@ const getLiveStreams = async (req, res) => {
             maxKm,
             roomType: req.query.roomType || 'VIDEO'
         });
+        // #2: a live whose host is inside the host-away grace has no picture: leave it out of the
+        // list until the host is back (a page can come back a little short; such lives are rare).
+        const away = await awayStreamIds((listed || []).map((s) => s.streamId || s.id));
+        const streams = away.size ? listed.filter((s) => !away.has(String(s.streamId || s.id))) : listed;
         if (!streams || streams.length === 0) {
             return res.json({
                 success: true,

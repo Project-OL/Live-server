@@ -25,7 +25,7 @@ export const HANDLED_EVENTS = new Set([
     "accept_sheet_invite", "toggle_mic_permission", "set_chat_permission", "request_to_join_sheet",
     "accept_sheet_request", "reject_sheet_request", "toggle_sheet_mute", "toggle_self_mute",
     "remove_from_sheet", "toggle_camera_state", "leave_sheet", "clear_chat", "send_gift",
-    "send_lucky_gift", "SEND_MESSAGE", "network_quality",
+    "send_lucky_gift", "SEND_MESSAGE", "network_quality", "host_background", "host_foreground",
     // Party rooms (src/party/partySocket.js validates and rate-limits these itself).
     "party_request_seat", "party_cancel_request", "party_accept_invite", "party_decline_invite",
     "party_move_seat", "party_leave_seat", "party_self_mute", "party_approve", "party_reject",
@@ -42,6 +42,8 @@ const SCHEMAS = {
     stream_heartbeat: { streamId: ID() },
     join_stream: { streamId: ID() },
     leave_stream: { streamId: ID() },
+    host_background: { streamId: ID() },
+    host_foreground: { streamId: ID() },
     decline_sheet_invite: { streamId: ID() },
     accept_sheet_invite: { streamId: ID() },
     request_to_join_sheet: { streamId: ID() },

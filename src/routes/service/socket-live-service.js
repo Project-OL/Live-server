@@ -44,6 +44,7 @@ import {
 } from '../../services/cluster.service.js';
 import { clientMessage } from '../../utils/clientError.js';
 import { leaveIsForCurrentStream } from './streamSocketState.js';
+import { markHostAway, clearHostAway, isHostAway, liveStreamWhere } from './hostAway.js';
 
 
 let ioInstance = null;
@@ -111,6 +112,11 @@ registerDurableHandler(HOST_DISCONNECT_TIMER, async (key, payload) => {
 
     if (activeCall || isReturnGraceActive) {
         console.log(`[Socket Host Disconnect Timeout] Host ${userId} is currently on active Video Call or in 2-min Return window. Skipping auto-end for stream ${streamId}.`);
+        return;
+    }
+    // #2: inside the host-away grace the heartbeat sweep decides (it ends the live when the grace runs out).
+    if (await isHostAway(activeStream.streamId || streamId)) {
+        console.log(`[Socket Host Disconnect Timeout] Host ${userId} is inside the host-away grace for stream ${streamId}. Skipping auto-end.`);
         return;
     }
 
@@ -287,6 +293,10 @@ export const setupLiveSockets = (io) => {
                                     console.log(`[Socket Host Reconnect] Host ${userId} reconnected to stream ${streamId}. Clearing disconnect timer.`);
                                     await redisClient.del(disconnectTimerKey).catch(() => { });
                                 }
+                                // #2: the host is back; the live shows in the list again.
+                                if (await clearHostAway(streamId)) {
+                                    console.log(`[Host Away] host ${userId} back in stream ${streamId} (join_stream).`);
+                                }
 
                                 // 2. Check and clear 2-minute Video Call Return Grace Timer
                                 clearHostReturnTimeout(userId);
@@ -422,6 +432,36 @@ export const setupLiveSockets = (io) => {
                 if (socket.data && socket.data.isStealth) {
                     await removeSessionAlias(streamId, userId);
                 }
+            }
+        });
+
+        // #2 host-away grace (hostAway.js): the host's app is going to the background / is back.
+        socket.on("host_background", async ({ streamId } = {}) => {
+            try {
+                const r = await markHostAway(streamId, userId, { prisma });
+                if (r.ok) {
+                    console.log(`[Host Away] host ${userId} backgrounded stream ${r.streamIdKey}; grace ${r.graceMs} ms.`);
+                } else if (r.why !== 'off') {
+                    console.log(`[Host Away] host_background from ${userId || 'unknown'} for ${streamId} ignored (${r.why}).`);
+                }
+            } catch (err) {
+                console.error("[Host Away] host_background failed:", err.message);
+            }
+        });
+
+        socket.on("host_foreground", async ({ streamId } = {}) => {
+            try {
+                if (!userId || !streamId) return;
+                const stream = await prisma.liveStream.findFirst({
+                    where: liveStreamWhere(streamId),
+                    select: { id: true, streamId: true, userId: true }
+                });
+                if (!stream || stream.userId !== userId) return;
+                if (await clearHostAway(stream.streamId || stream.id)) {
+                    console.log(`[Host Away] host ${userId} back in stream ${stream.streamId || stream.id} (host_foreground).`);
+                }
+            } catch (err) {
+                console.error("[Host Away] host_foreground failed:", err.message);
             }
         });
 
