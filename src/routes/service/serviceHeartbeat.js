@@ -11,6 +11,7 @@ import { disconnectMeta } from '../../services/socketDisconnect.service.js';
 import { isLeader, onShutdown } from '../../services/cluster.service.js';
 import { heartbeatVerdict } from './heartbeatPolicy.js';
 import { forEachLimit } from '../../utils/forEachLimit.js';
+import { isHostAway } from './hostAway.js';
 
 /**
  * How long a host may go silent (no heartbeat) before the stream is auto-ended.
@@ -229,6 +230,10 @@ const hostPausedForCallOrReturn = async (hostUserId, streamIdKey) => {
         const returnTimer2 = await redisClient.get(`host:return_timer:${hostUserId}`);
         if (returnTimer1 || returnTimer2) {
             return { paused: true, why: '2-minute return grace' };
+        }
+        // #2: the host's app reported going to the background (host_background).
+        if (await isHostAway(streamIdKey)) {
+            return { paused: true, why: 'host away grace' };
         }
     }
     return { paused: false };

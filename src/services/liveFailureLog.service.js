@@ -96,6 +96,28 @@ const sanitizeMeta = (meta) => {
     return n > 0 ? out : null;
 };
 
+/**
+ * The app's optional `stats` object (video telemetry and any event): flat, at most 20 keys, finite
+ * numbers, booleans and strings up to 64 characters. Anything else is dropped without an error.
+ */
+export const sanitizeStats = (stats) => {
+    if (!stats || typeof stats !== 'object' || Array.isArray(stats)) return null;
+    const out = {};
+    let n = 0;
+    for (const [k, v] of Object.entries(stats)) {
+        if (n >= 20) break;
+        if (typeof k !== 'string' || !/^[A-Za-z0-9_]{1,40}$/.test(k)) continue;
+        if (typeof v === 'number') {
+            if (!Number.isFinite(v)) continue;
+            out[k] = v;
+        } else if (typeof v === 'boolean') out[k] = v;
+        else if (typeof v === 'string' && v.length <= 64) out[k] = v;
+        else continue;
+        n += 1;
+    }
+    return n > 0 ? out : null;
+};
+
 const utcDay = (d = new Date()) => d.toISOString().slice(0, 10);
 
 const AREA_BY_KIND = {
@@ -110,10 +132,25 @@ const AREA_BY_KIND = {
     CLIENT_EVENT: 'app',
 };
 
+/**
+ * Video telemetry the app reports on a timer (not failures): VIDEO_TX (host, every 30 s), VIDEO_RX
+ * (viewer, every 30 s), JOIN_TIMING (viewer, once per join). Far more frequent than failures, so they
+ * are stored in Postgres only: no warn line, no Redis list / daily counts, no dedupe key, and a
+ * shorter retention (LIVE_TELEMETRY_RETENTION_DAYS, default 14). LIVE_CLIENT_TELEMETRY=off drops them.
+ */
+export const TELEMETRY_CODES = new Set(['VIDEO_TX', 'VIDEO_RX', 'JOIN_TIMING']);
+export const telemetryEnabled = () =>
+    String(process.env.LIVE_CLIENT_TELEMETRY || 'on').trim().toLowerCase() !== 'off';
+const telemetryRetentionDays = () => {
+    const n = Number(process.env.LIVE_TELEMETRY_RETENTION_DAYS);
+    return Number.isFinite(n) && n >= 1 ? Math.min(n, RETENTION_DAYS) : 14;
+};
+
 /** Expected or user-driven outcomes: kept for funnels, never alerted on. */
 const INFO_CODES = new Set([
     'LIVE_STREAM_START_BANNED', 'STREAM_NOT_FOUND', 'STREAM_NOT_LIVE', 'KICKED', 'BAD_PASSWORD',
     'CANCELLED_BY_USER', 'APP_BACKGROUNDED', 'STREAM_ENDED_BY_SERVER', 'NET_OFFLINE',
+    ...TELEMETRY_CODES,
 ]);
 
 /** Default severity for app-reported failure codes (taxonomy in the hardening plan). */
@@ -148,8 +185,10 @@ const bump = (sev) => SEVERITIES[Math.max(0, SEVERITIES.indexOf(sev) - 1)];
  * A host with more than 20 viewers, or an app crash on a live/call screen, is one level higher.
  */
 export const deriveSeverity = ({ kind, code, severity, meta, role }) => {
-    if (severity && SEVERITY_SET.has(severity)) return severity;
     const c = String(code || '').toUpperCase();
+    // Telemetry is never a failure, whatever severity the app sends or how many viewers there are.
+    if (TELEMETRY_CODES.has(c)) return 'S4';
+    if (severity && SEVERITY_SET.has(severity)) return severity;
     let sev;
     if (INFO_CODES.has(c)) sev = 'S4';
     else if (kind === 'HEARTBEAT_LOST') sev = c === 'HOST_NO_VIDEO' ? 'S2' : 'S1';
@@ -197,13 +236,18 @@ const persist = (event) => {
  *           status?: number|null, code?: string|null, message?: string|null, meta?: object|null,
  *           area?: string, severity?: string, source?: 'server'|'app', role?: string|null,
  *           occurredAt?: string|Date, appVersion?: string, platform?: string,
- *           deviceModel?: string, network?: string, id?: string }} evt
+ *           deviceModel?: string, network?: string, id?: string,
+ *           stats?: object|null, quiet?: boolean }} evt
+ *   stats  stored as meta.stats (see sanitizeStats)
+ *   quiet  Postgres only: no warn line, no Redis list or daily counts (video telemetry)
  */
 export const recordLiveFailure = (evt) => {
     try {
         if (!evt || !KIND_SET.has(evt.kind)) return null;
         const receivedAt = new Date().toISOString();
-        const meta = sanitizeMeta(evt.meta);
+        let meta = sanitizeMeta(evt.meta);
+        const stats = sanitizeStats(evt.stats);
+        if (stats) meta = { ...(meta || {}), stats };
         const role = evt.role ?? meta?.role ?? null;
         const event = {
             id: evt.id && UUID_RE.test(evt.id) ? evt.id : crypto.randomUUID(),
@@ -229,6 +273,11 @@ export const recordLiveFailure = (evt) => {
             deviceModel: clip(evt.deviceModel ?? meta?.deviceModel, 64),
             network: clip(evt.network ?? meta?.network, 16),
         };
+
+        if (evt.quiet) {
+            persist(event);
+            return event;
+        }
 
         // Kind stays first after the tag: Cloud Monitoring metric live_streams_auto_ended matches
         // "[LiveFailure] (GHOST_STREAM_ENDED|HEARTBEAT_LOST)".
@@ -295,8 +344,13 @@ export const recordClientEvent = async (userId, raw, headerAppVersion, now = Dat
     const occurred = Date.parse(raw.occurredAt);
     if (!Number.isFinite(occurred)) return 'bad_occurredAt';
     if (occurred < now - CLIENT_EVENT_MAX_AGE_MS || occurred > now + 5 * 60_000) return 'occurredAt_out_of_range';
+    const telemetry = TELEMETRY_CODES.has(failureCode);
+    // Switched off: accepted (so the app's queue doesn't retry it) but not kept.
+    if (telemetry && !telemetryEnabled()) return 'ok';
     const id = typeof raw.id === 'string' && UUID_RE.test(raw.id) ? raw.id.toLowerCase() : null;
-    if (id && redisClient.isOpen) {
+    // Telemetry skips the 8-day dedupe key: at one event per user every 30 s those keys would fill
+    // Redis, and a rare duplicate sample doesn't change a distribution.
+    if (id && !telemetry && redisClient.isOpen) {
         try {
             const fresh = await redisClient.set(seenKey(id), '1', { NX: true, EX: SEEN_TTL_SECONDS });
             if (fresh === null) return 'duplicate';
@@ -333,6 +387,8 @@ export const recordClientEvent = async (userId, raw, headerAppVersion, now = Dat
             crashId: str(raw.crashId, 64),
             viewers: num(raw.viewers),
         },
+        stats: raw.stats,
+        quiet: telemetry,
     });
     return 'ok';
 };
@@ -342,7 +398,14 @@ export const pruneOldFailureEvents = async () => {
     const cutoff = new Date(Date.now() - RETENTION_DAYS * 86400 * 1000);
     const { count } = await prisma.liveFailureEvent.deleteMany({ where: { occurredAt: { lt: cutoff } } });
     if (count) console.log(`[LiveFailure] pruned ${count} events older than ${RETENTION_DAYS} days`);
-    return count;
+    // Video telemetry is kept for a shorter time (index live_failure_events_code_idx).
+    const days = telemetryRetentionDays();
+    const tCutoff = new Date(Date.now() - days * 86400 * 1000);
+    const { count: tCount } = await prisma.liveFailureEvent.deleteMany({
+        where: { failureCode: { in: [...TELEMETRY_CODES] }, occurredAt: { lt: tCutoff } },
+    });
+    if (tCount) console.log(`[LiveFailure] pruned ${tCount} telemetry events older than ${days} days`);
+    return count + tCount;
 };
 
 const readEvents = async () => {
