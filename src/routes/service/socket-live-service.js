@@ -43,6 +43,7 @@ import {
     cancelDurable
 } from '../../services/cluster.service.js';
 import { clientMessage } from '../../utils/clientError.js';
+import { leaveIsForCurrentStream } from './streamSocketState.js';
 
 
 let ioInstance = null;
@@ -204,6 +205,9 @@ export const setupLiveSockets = (io) => {
             socket.data = socket.data || {};
             socket.data.streamId = streamId;
             socket.data.userId = userId;
+            // Set again below for a non-stealth join; never carried over from an earlier live on this socket.
+            socket.data.isHost = false;
+            socket.data.dbStreamId = null;
             console.log(`[Socket] User ${userId || 'unknown'} joined stream room: ${streamId}`);
             await party.onJoin(streamId);
 
@@ -392,10 +396,15 @@ export const setupLiveSockets = (io) => {
 
         socket.on("leave_stream", async ({ streamId }) => {
             socket.leave(streamId);
-            socket.leave(LIVE_ROOMS_ALL);
-            socket.leave(LIVE_ROOMS_PARTY);
-            if (socket.data) {
-                delete socket.data.streamId;
+            // A late leave for the previous live (fast swipe) must not undo the join of the new one.
+            if (leaveIsForCurrentStream(socket.data?.streamId, streamId)) {
+                socket.leave(LIVE_ROOMS_ALL);
+                socket.leave(LIVE_ROOMS_PARTY);
+                if (socket.data) {
+                    delete socket.data.streamId;
+                }
+            } else {
+                console.log(`[Socket] Late leave_stream for ${streamId} from ${userId || 'unknown'}; still in ${socket.data.streamId}.`);
             }
             console.log(`[Socket] User ${userId || 'unknown'} left stream room: ${streamId}`);
             const partySid = socket.data?.partyStreamId;
