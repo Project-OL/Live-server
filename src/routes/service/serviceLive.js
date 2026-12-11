@@ -2,6 +2,7 @@ import { currentCallerCoinsPerMinute } from '../../services/callRate.service.js'
 import prisma from '../../config/prisma.js';
 import crypto from 'crypto';
 import { AccessToken, RoomServiceClient, EgressClient } from 'livekit-server-sdk';
+import { viewerGrant } from './viewerGrant.js';
 import { client as redisClient } from '../../config/redis.js';
 import dotenv from 'dotenv';
 import { isUserRestrictedFast } from './serviceAdmin.js';
@@ -70,12 +71,7 @@ export const generateStreamViewerToken = async (roomName, participantId) => {
     const at = new AccessToken(apiKey, apiSecret, {
         identity: participantId,
     });
-    at.addGrant({
-        roomJoin: true,
-        room: roomName,
-        canPublish: !audioMuted,
-        canSubscribe: true,
-    });
+    at.addGrant(viewerGrant(roomName, { audioMuted }));
     return await at.toJwt();
 };
 
