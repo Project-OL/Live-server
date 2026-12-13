@@ -4,7 +4,7 @@ import { liveStreamWhere } from './hostAway.js';
 
 /**
  * Host left the app: tell viewers, and end the live if the host is not back in time
- * (LIVE-67, 2026-12-13).
+ * (LIVE-70, 2026-12-13).
  *
  * App 2.0.0+28 keeps the host's socket and LiveKit session open in the background, but the camera
  * (beauty filter) stops sending frames while the track stays "published". Viewers sat on a frozen

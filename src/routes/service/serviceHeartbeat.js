@@ -254,7 +254,7 @@ const checkStream = async (io, stream, now) => {
     // LiveKit presence of the host, looked up at most once per tick per stream.
     let hostInLk = null;
 
-    // LIVE-67: the host's app reported going to the background and the host is not back in time.
+    // LIVE-70: the host's app reported going to the background and the host is not back in time.
     // Skipped while the opt-in host-away grace (hostAway.js) holds the live for longer.
     if (stream.roomType !== 'PARTY') {
         const awayMs = await hostBackgroundOverdueMs(streamIdKey, now).catch(() => null);

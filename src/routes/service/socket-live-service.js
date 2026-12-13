@@ -298,7 +298,7 @@ export const setupLiveSockets = (io) => {
                                 if (await clearHostAway(streamId)) {
                                     console.log(`[Host Away] host ${userId} back in stream ${streamId} (join_stream).`);
                                 }
-                                // LIVE-67: the host is back in the room.
+                                // LIVE-70: the host is back in the room.
                                 clearHostBackground(streamId, userId, { source: 'join_stream' }).catch(() => { });
 
                                 // 2. Check and clear 2-minute Video Call Return Grace Timer

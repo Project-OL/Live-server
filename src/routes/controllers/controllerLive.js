@@ -1816,7 +1816,7 @@ const reportClientEvents = async (req, res) => {
         } else if (r === 'duplicate') duplicates += 1;
         else rejected.push({ index: i, reason: r });
     }
-    // LIVE-67: host left / came back to the app (hostBackgroundEnd.js). Off the response path.
+    // LIVE-70: host left / came back to the app (hostBackgroundEnd.js). Off the response path.
     if (lifecycle.length) applyClientLifecycleEvents(req.userId, lifecycle).catch(() => { });
     return res.status(202).json({ success: true, accepted, duplicates, rejected });
 };
