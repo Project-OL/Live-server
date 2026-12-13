@@ -58,6 +58,7 @@ import { withLuckyEmitOnce } from '../../modules/luckyGift/emitDedupe.js';
 import { withSheetPublicIds } from '../service/roomPublicId.js';
 import { viewerPlayback } from '../service/liveHlsMode.js';
 import { awayStreamIds } from '../service/hostAway.js';
+import { applyClientLifecycleEvents } from '../service/hostBackgroundEnd.js';
 import { livekitRoomService } from '../service/livekitPresence.js';
 import { partyService, PARTY_ROOM_TYPE, VIDEO_ROOM_TYPE } from '../../party/partyService.js';
 import { validateGiftTargets, sendGiftToTargets, classifyGiftError } from '../../party/partyGifts.js';
@@ -1806,12 +1807,17 @@ const reportClientEvents = async (req, res) => {
     let accepted = 0;
     let duplicates = 0;
     const rejected = [];
+    const lifecycle = [];
     for (let i = 0; i < events.length; i += 1) {
         const r = await recordClientEvent(req.userId, events[i], req.headers['x-app-version']);
-        if (r === 'ok') accepted += 1;
-        else if (r === 'duplicate') duplicates += 1;
+        if (r === 'ok') {
+            accepted += 1;
+            lifecycle.push(events[i]);
+        } else if (r === 'duplicate') duplicates += 1;
         else rejected.push({ index: i, reason: r });
     }
+    // LIVE-67: host left / came back to the app (hostBackgroundEnd.js). Off the response path.
+    if (lifecycle.length) applyClientLifecycleEvents(req.userId, lifecycle).catch(() => { });
     return res.status(202).json({ success: true, accepted, duplicates, rejected });
 };
 
