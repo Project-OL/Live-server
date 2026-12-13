@@ -5,6 +5,8 @@ import {
 } from './serviceLive.js';
 import { livekitHostIsPresent } from './livekitPresence.js';
 import { HOST_NOVIDEO_MAX_MS, hostNoVideoKey, hostNoVideoMode, hostNoVideoMs } from './hostNoVideo.js';
+import { hostBackgroundOverdueMs, hostBgMode, hostBgGraceMs, dropHostBackground } from './hostBackgroundEnd.js';
+const bgLoggedAt = new Map();
 import { LIVE_FAILURE_KINDS, recordLiveFailure, pruneOldFailureEvents } from '../../services/liveFailureLog.service.js';
 import { hostStreamFacts, livekitCause } from '../../services/livekitEvents.service.js';
 import { disconnectMeta } from '../../services/socketDisconnect.service.js';
@@ -251,6 +253,38 @@ const checkStream = async (io, stream, now) => {
     const ageMs = now - startTime;
     // LiveKit presence of the host, looked up at most once per tick per stream.
     let hostInLk = null;
+
+    // LIVE-67: the host's app reported going to the background and the host is not back in time.
+    // Skipped while the opt-in host-away grace (hostAway.js) holds the live for longer.
+    if (stream.roomType !== 'PARTY') {
+        const awayMs = await hostBackgroundOverdueMs(streamIdKey, now).catch(() => null);
+        if (awayMs !== null && !(await isHostAway(streamIdKey))) {
+            const mode = await hostBgMode();
+            if (mode === 'enforce') {
+                console.warn(`[Host Background] Stream ${streamIdKey} host away from the app for ${awayMs} ms; ending (HOST_BACKGROUND).`);
+                await dropHostBackground(streamIdKey, hostUserId);
+                await endFromSweep(io, stream, streamIdKey, {
+                    reason: "HOST_BACKGROUND",
+                    message: "Live stream ended because the host left the app.",
+                    logTag: "Host Background",
+                    failure: {
+                        kind: LIVE_FAILURE_KINDS.HEARTBEAT_LOST,
+                        userId: hostUserId,
+                        streamId: streamIdKey,
+                        code: 'HOST_BACKGROUND_TIMEOUT',
+                        message: `Host left the app and was not back within ${hostBgGraceMs()} ms; stream auto-ended.`,
+                        meta: { ageMs, awayMs }
+                    }
+                });
+                return;
+            }
+            if (mode === 'log' && now - (bgLoggedAt.get(streamIdKey) || 0) >= 60000) {
+                bgLoggedAt.set(streamIdKey, now);
+                if (bgLoggedAt.size > 5000) bgLoggedAt.clear();
+                console.warn(`[Host Background] mode=log would end stream ${streamIdKey}: host away from the app for ${Math.round(awayMs / 1000)} s.`);
+            }
+        }
+    }
 
     // --- Ghost / Wi-Fi: go-live created DB row but host never joined LiveKit ---
     if (GHOST_SWEEP_ENABLED && ageMs >= LIVEKIT_HOST_GRACE_MS) {

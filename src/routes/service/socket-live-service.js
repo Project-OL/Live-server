@@ -45,6 +45,7 @@ import {
 import { clientMessage } from '../../utils/clientError.js';
 import { leaveIsForCurrentStream } from './streamSocketState.js';
 import { markHostAway, clearHostAway, isHostAway, liveStreamWhere } from './hostAway.js';
+import { markHostBackground, clearHostBackground } from './hostBackgroundEnd.js';
 
 
 let ioInstance = null;
@@ -297,6 +298,8 @@ export const setupLiveSockets = (io) => {
                                 if (await clearHostAway(streamId)) {
                                     console.log(`[Host Away] host ${userId} back in stream ${streamId} (join_stream).`);
                                 }
+                                // LIVE-67: the host is back in the room.
+                                clearHostBackground(streamId, userId, { source: 'join_stream' }).catch(() => { });
 
                                 // 2. Check and clear 2-minute Video Call Return Grace Timer
                                 clearHostReturnTimeout(userId);
@@ -438,6 +441,7 @@ export const setupLiveSockets = (io) => {
         // #2 host-away grace (hostAway.js): the host's app is going to the background / is back.
         socket.on("host_background", async ({ streamId } = {}) => {
             try {
+                markHostBackground(streamId, userId, { source: 'socket' }).catch(() => { });
                 const r = await markHostAway(streamId, userId, { prisma });
                 if (r.ok) {
                     console.log(`[Host Away] host ${userId} backgrounded stream ${r.streamIdKey}; grace ${r.graceMs} ms.`);
@@ -452,6 +456,7 @@ export const setupLiveSockets = (io) => {
         socket.on("host_foreground", async ({ streamId } = {}) => {
             try {
                 if (!userId || !streamId) return;
+                clearHostBackground(streamId, userId, { source: 'socket host_foreground' }).catch(() => { });
                 const stream = await prisma.liveStream.findFirst({
                     where: liveStreamWhere(streamId),
                     select: { id: true, streamId: true, userId: true }
