@@ -74,6 +74,10 @@ export const _resetModeCache = () => {
 };
 
 const notify = async (redis, streamIdKey, userId, state, mode, deps = {}) => {
+    // LIVE-71: viewers on newer apps get `live_state` (away / back), whatever this rule's mode.
+    // Loaded lazily: liveState imports this module.
+    const publish = deps.publishLiveState || (await import('./liveState.js')).publishLiveState;
+    await publish(streamIdKey, deps.liveStateDeps || {});
     if (mode !== 'enforce') return;
     try {
         await redis.set(netStateKey(streamIdKey, userId), state, { EX: 600 });
@@ -195,7 +199,8 @@ export const dropHostBackground = async (streamIdKey, userId, redis = redisClien
     if (userId) await redis.del(userKey(userId)).catch(() => { });
 };
 
-const FOREGROUND_ONLY = new Set(['HOST_RESUME', 'VIDEO_TX', 'JOIN_TIMING']);
+// LIVE-71: the in-app minimize overlay (HOST_MINIMIZE / HOST_RESTORE) is also in the foreground.
+const FOREGROUND_ONLY = new Set(['HOST_RESUME', 'VIDEO_TX', 'JOIN_TIMING', 'HOST_MINIMIZE', 'HOST_RESTORE']);
 
 /**
  * Apply lifecycle reports from one client-events batch, oldest first. Never throws.
@@ -212,7 +217,7 @@ export const applyClientLifecycleEvents = async (userId, events, deps = {}) => {
             if (e.role && e.role !== 'host') continue;
             if (!e.streamId) continue;
             await markHostBackground(e.streamId, userId, { occurredAt: e.at, source: 'client-event' }, deps);
-        } else if (e.code === 'HOST_RESUME' || e.role === 'host' || e.code === 'VIDEO_TX') {
+        } else if (e.code === 'HOST_RESUME' || e.code === 'HOST_MINIMIZE' || e.code === 'HOST_RESTORE' || e.role === 'host' || e.code === 'VIDEO_TX') {
             await clearHostBackground(e.streamId, userId, { occurredAt: e.at, source: `client-event ${e.code}` }, deps);
         }
     }

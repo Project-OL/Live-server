@@ -4,7 +4,9 @@ import {
     endLiveStreamService,
 } from './serviceLive.js';
 import { livekitHostIsPresent } from './livekitPresence.js';
-import { HOST_NOVIDEO_MAX_MS, hostNoVideoKey, hostNoVideoMode, hostNoVideoMs } from './hostNoVideo.js';
+import { hostNoVideoMaxMs, hostNoVideoKey, hostNoVideoMode, hostNoVideoMs } from './hostNoVideo.js';
+import { publishLiveState, endedPayload, liveStateMode, LIVE_STATE_EVENT } from './liveState.js';
+import { cfgMs } from '../../utils/liveCfg.js';
 import { hostBackgroundOverdueMs, hostBgMode, hostBgGraceMs, dropHostBackground } from './hostBackgroundEnd.js';
 const bgLoggedAt = new Map();
 import { LIVE_FAILURE_KINDS, recordLiveFailure, pruneOldFailureEvents } from '../../services/liveFailureLog.service.js';
@@ -126,9 +128,12 @@ const isHostConfirmed = async (streamIdKey) => {
  * clears it. Rolled out like SEC-05:
  *   LIVE_HOST_ABSENCE_MODE=log      default: count and log what would be ended
  *   LIVE_HOST_ABSENCE_MODE=enforce  end the stream (reason HOST_MEDIA_LOST)
- * LIVE_HOST_ABSENCE_MAX_MS, default 5 minutes.
+ * Limit (LIVE-71, was a fixed 5 minutes): Redis live:cfg:host_absence_max_ms, else
+ * LIVE_HOST_ABSENCE_MAX_MS, else 2 minutes; 60 s to 30 min.
  */
-const HOST_ABSENCE_MAX_MS = Number(process.env.LIVE_HOST_ABSENCE_MAX_MS || 5 * 60 * 1000);
+export const DEFAULT_HOST_ABSENCE_MAX_MS = 2 * 60 * 1000;
+const hostAbsenceMaxMs = () =>
+    cfgMs('live:cfg:host_absence_max_ms', 'LIVE_HOST_ABSENCE_MAX_MS', DEFAULT_HOST_ABSENCE_MAX_MS, { min: 60_000, max: 30 * 60_000 });
 export const hostAbsenceMode = () =>
     String(process.env.LIVE_HOST_ABSENCE_MODE || 'log').trim().toLowerCase() === 'enforce' ? 'enforce' : 'log';
 const hostAbsentKey = (streamIdKey) => `stream:host_absent_since:${streamIdKey}`;
@@ -178,6 +183,12 @@ const emitStreamEnded = (io, stream, streamIdKey, reason, message) => {
     if (stream.id && stream.id !== streamIdKey) {
         io.to(stream.id).emit("stream_ended", payload);
     }
+    // LIVE-71: the same end as a live_state for newer apps.
+    liveStateMode()
+        .then((mode) => {
+            if (mode === "enforce") io.to(streamIdKey).emit(LIVE_STATE_EVENT, endedPayload(streamIdKey, payload));
+        })
+        .catch(() => { });
 };
 
 /**
@@ -254,6 +265,10 @@ const checkStream = async (io, stream, now) => {
     // LiveKit presence of the host, looked up at most once per tick per stream.
     let hostInLk = null;
 
+    // LIVE-71: states that change on their own (switching / host weak expire, reconnecting shows
+    // after 3 s) reach viewers on this tick. Cheap: one MGET and one GET per stream.
+    if (stream.roomType !== 'PARTY') await publishLiveState(streamIdKey).catch(() => { });
+
     // LIVE-70: the host's app reported going to the background and the host is not back in time.
     // Skipped while the opt-in host-away grace (hostAway.js) holds the live for longer.
     if (stream.roomType !== 'PARTY') {
@@ -297,7 +312,7 @@ const checkStream = async (io, stream, now) => {
             clearHostAbsent(streamIdKey);
             // Party rooms are audio-only: the host never publishes video.
             const noVideoMs = stream.roomType === 'PARTY' ? null : await hostNoVideoMs(streamIdKey, hostUserId, now);
-            if (noVideoMs !== null && noVideoMs >= HOST_NOVIDEO_MAX_MS) {
+            if (noVideoMs !== null && noVideoMs >= await hostNoVideoMaxMs()) {
                 if (hostNoVideoMode() === 'enforce') {
                     console.warn(`[Host No Video] Stream ${streamIdKey} host in LiveKit without video for ${noVideoMs} ms; ending (HOST_MEDIA_LOST).`);
                     await endFromSweep(io, stream, streamIdKey, {
@@ -332,7 +347,7 @@ const checkStream = async (io, stream, now) => {
                 // check below handles a silent host; LIVE-15 caps a host who keeps
                 // heartbeating without media.
                 const absentMs = await noteHostAbsent(streamIdKey);
-                if (absentMs >= HOST_ABSENCE_MAX_MS) {
+                if (absentMs >= await hostAbsenceMaxMs()) {
                     if (hostAbsenceMode() === 'enforce') {
                         console.warn(`[Host Absence] Stream ${streamIdKey} host off LiveKit for ${absentMs} ms; ending (HOST_MEDIA_LOST).`);
                         await endFromSweep(io, stream, streamIdKey, {

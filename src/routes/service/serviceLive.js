@@ -1,4 +1,5 @@
 import { currentCallerCoinsPerMinute } from '../../services/callRate.service.js';
+import { listRankMode, rankedPage, dropHidden } from './liveListRank.js';
 import prisma from '../../config/prisma.js';
 import crypto from 'crypto';
 import { AccessToken, RoomServiceClient, EgressClient } from 'livekit-server-sdk';
@@ -65,11 +66,12 @@ export const generateStreamHostToken = async (roomName, participantId) => {
     return await at.toJwt();
 };
 
-export const generateStreamViewerToken = async (roomName, participantId) => {
+export const generateStreamViewerToken = async (roomName, participantId, { ttl } = {}) => {
     const audioMuted = participantId ? await isUserRestrictedFast(participantId, 'LIVE_AUDIO_MUTE') : false;
 
     const at = new AccessToken(apiKey, apiSecret, {
         identity: participantId,
+        ...(ttl ? { ttl } : {}),
     });
     at.addGrant(viewerGrant(roomName, { audioMuted }));
     return await at.toJwt();
@@ -607,6 +609,13 @@ export const getLiveStreamsService = async ({ page = 1, limit = 20, country = nu
     // Party rooms list separately (?roomType=PARTY); the default feed stays video-only so the
     // shipped app never opens an audio room as a video live.
     const rt = String(roomType || '').toUpperCase() === PARTY_ROOM_TYPE ? PARTY_ROOM_TYPE : VIDEO_ROOM_TYPE;
+    // LIVE-71 (liveListRank.js): video lists hide lives with no picture and sort the whole list.
+    const rankOn = rt === VIDEO_ROOM_TYPE && (await listRankMode().catch(() => 'off')) === 'enforce';
+    const loadTags = async (userIds) => {
+        if (!userIds.length) return new Map();
+        const users = await prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, admin_tags: true } });
+        return new Map(users.map((u) => [u.id, u.admin_tags || []]));
+    };
 
     let whereClause = {
         isLive: true,
@@ -696,9 +705,10 @@ export const getLiveStreamsService = async ({ page = 1, limit = 20, country = nu
 
         // Sort by distance ascending (nearest first)
         nearbyStreams.sort((a, b) => a.distanceKm - b.distanceKm);
+        const visibleNearby = rankOn ? await dropHidden(nearbyStreams) : nearbyStreams;
 
-        const totalNearby = nearbyStreams.length;
-        const paginatedStreams = nearbyStreams.slice(skip, skip + limitNum);
+        const totalNearby = visibleNearby.length;
+        const paginatedStreams = visibleNearby.slice(skip, skip + limitNum);
 
         return {
             streams: paginatedStreams,
@@ -733,6 +743,22 @@ export const getLiveStreamsService = async ({ page = 1, limit = 20, country = nu
         // Ids come from the join (same filter, order and paging); rows come from Prisma so the
         // response objects are exactly as before.
         const c = country.trim();
+        if (rankOn) {
+            const { streams: ranked, total } = await rankedPage({
+                cacheKey: `${rt}|c:${c.toLowerCase()}`,
+                skip,
+                take: limitNum,
+                loadTags,
+                rows: async () => {
+                    const allIds = await prisma.$queryRaw`
+                        SELECT ls.id FROM live_streams ls JOIN users u ON u.id::text = ls.user_id::text
+                        WHERE ls.is_live = true AND ls.room_type = ${rt} AND lower(u.country) = lower(${c})`;
+                    const idList = allIds.map((r) => r.id);
+                    return idList.length ? prisma.liveStream.findMany({ where: { id: { in: idList } } }) : [];
+                },
+            });
+            return { streams: ranked, total, page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum), ranked: true };
+        }
         const [idRows, countRows] = await Promise.all([
             prisma.$queryRaw`
                 SELECT ls.id FROM live_streams ls JOIN users u ON u.id::text = ls.user_id::text
@@ -753,6 +779,18 @@ export const getLiveStreamsService = async ({ page = 1, limit = 20, country = nu
             limit: limitNum,
             totalPages: Math.ceil(total / limitNum)
         };
+    }
+
+    if (rankOn) {
+        const { streams: ranked, total } = await rankedPage({
+            // Following lists differ per user: not cached.
+            cacheKey: whereClause.userId ? null : `${rt}|all`,
+            skip,
+            take: limitNum,
+            loadTags,
+            rows: () => prisma.liveStream.findMany({ where: whereClause, orderBy: { startedAt: 'desc' } }),
+        });
+        return { streams: ranked, total, page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum), ranked: true };
     }
 
     const [streams, total] = await Promise.all([
