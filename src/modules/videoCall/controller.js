@@ -8,6 +8,7 @@ import { getActiveGiftCatalogPage, GIFT_CATALOG_PAGE_SIZE } from "../../services
 import { rejectNotOwner } from "../../utils/ownershipCheck.js";
 import { recordLivekitEvent, webhookMode } from "../../services/livekitEvents.service.js";
 import { handleLivekitNetworkEvent } from "../../services/networkNotice.service.js";
+import { handleLivekitStateEvent } from "../../routes/service/liveState.js";
 import { clientMessage } from "../../utils/clientError.js";
 
 // SEC-07: LiveKit signs every webhook with the API key/secret (Authorization header).
@@ -126,6 +127,8 @@ export const livekitWebhook = async (req, res) => {
     await recordLivekitEvent(event).catch(() => {});
     // BE-09: host / call-partner network notices (LIVE_NETWORK_NOTICE_MODE, default log).
     handleLivekitNetworkEvent(event).catch(() => {});
+    // LIVE-71: the host left LiveKit abnormally / rejoined -> live_state reconnecting / back.
+    handleLivekitStateEvent(event).catch(() => {});
     try {
         if (event && event.event === 'room_finished' && event.room?.name) {
             const session = await prisma.videoCallSession.findUnique({

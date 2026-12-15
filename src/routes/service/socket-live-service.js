@@ -46,6 +46,7 @@ import { clientMessage } from '../../utils/clientError.js';
 import { leaveIsForCurrentStream } from './streamSocketState.js';
 import { markHostAway, clearHostAway, isHostAway, liveStreamWhere } from './hostAway.js';
 import { markHostBackground, clearHostBackground } from './hostBackgroundEnd.js';
+import { handleHostSwitching, handleHostNet, liveStateForJoin, publishLiveState, endedPayload, liveStateMode, LIVE_STATE_EVENT } from './liveState.js';
 
 
 let ioInstance = null;
@@ -217,6 +218,8 @@ export const setupLiveSockets = (io) => {
             socket.data.dbStreamId = null;
             console.log(`[Socket] User ${userId || 'unknown'} joined stream room: ${streamId}`);
             await party.onJoin(streamId);
+            // LIVE-71: a joining viewer learns at once whether the host is away, camera off, etc.
+            liveStateForJoin(streamId).then((p) => { if (p) socket.emit(LIVE_STATE_EVENT, p); }).catch(() => { });
 
             if (userId) {
                 try {
@@ -298,7 +301,7 @@ export const setupLiveSockets = (io) => {
                                 if (await clearHostAway(streamId)) {
                                     console.log(`[Host Away] host ${userId} back in stream ${streamId} (join_stream).`);
                                 }
-                                // LIVE-67: the host is back in the room.
+                                // LIVE-70: the host is back in the room.
                                 clearHostBackground(streamId, userId, { source: 'join_stream' }).catch(() => { });
 
                                 // 2. Check and clear 2-minute Video Call Return Grace Timer
@@ -468,6 +471,15 @@ export const setupLiveSockets = (io) => {
             } catch (err) {
                 console.error("[Host Away] host_foreground failed:", err.message);
             }
+        });
+
+        // LIVE-71: the host's app is minimizing / restoring the live (camera moves to or from the
+        // small window), and the host's own upload as judged by the app's window rule.
+        socket.on("host_switching", (data) => {
+            handleHostSwitching(socket, userId, data).catch(() => { });
+        });
+        socket.on("host_net", (data) => {
+            handleHostNet(socket, userId, data).catch(() => { });
         });
 
         // BE-09: the app reports its own LiveKit quality; viewers / the call partner get a notice.
@@ -958,6 +970,7 @@ export const setupLiveSockets = (io) => {
                     userId,
                     isCameraOn: Boolean(isCameraOn)
                 });
+                publishLiveState(streamObj?.streamId || streamId).catch(() => { });
                 console.log(`[Socket] Host ${userId} toggled camera state to ${isCameraOn} in stream ${streamId}`);
             } catch (err) {
                 console.error("[Socket] toggle_camera_state failed:", err.message);
@@ -1184,6 +1197,17 @@ export const broadcastToStream = (streamId, eventName, data) => {
     // LIVE-34: sockets only ever join `user:<id>` and the bare stream id (join_stream), so the old
     // second emit to `stream:<id>` reached no one and cost an extra Redis-adapter publish.
     ioInstance.to(streamId).emit(eventName, data);
+    if (eventName === "stream_ended") sendEndedState(streamId, data);
+};
+
+/** LIVE-71: every stream_ended also goes out as live_state `ended` (same reason and message). */
+export const sendEndedState = (streamId, data) => {
+    if (!ioInstance || !streamId) return;
+    liveStateMode()
+        .then((mode) => {
+            if (mode === "enforce") ioInstance.to(String(streamId)).emit(LIVE_STATE_EVENT, endedPayload(String(streamId), data));
+        })
+        .catch(() => { });
 };
 
 /**

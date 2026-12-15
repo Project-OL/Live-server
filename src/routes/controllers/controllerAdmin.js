@@ -10,6 +10,7 @@ import {
 } from '../service/serviceAdmin.js';
 import { listLiveFailures } from '../../services/liveFailureLog.service.js';
 import { clientMessage } from '../../utils/clientError.js';
+import { LIVE_STATE_EVENT } from '../service/liveState.js';
 
 const router = express.Router();
 
@@ -197,7 +198,38 @@ export const getLiveFailures = async (req, res) => {
 };
 
 // Admin Endpoints
+/**
+ * LIVE-71 (B-7), staging only (LIVE_TEST_TOOLS=on): POST /admin/live/test-state
+ * { streamId, state, reason?, message? } sends one `live_state` message into a live room, so every
+ * viewer message can be checked on a phone without staging a real failure. Nothing is stored and
+ * the live is never ended ("ended" only sends the message). 404 when the switch is off.
+ */
+const TEST_STATES = new Set(['live', 'away', 'camera_off', 'switching', 'reconnecting', 'host_weak', 'ended']);
+const sendTestLiveState = async (req, res) => {
+    if (String(process.env.LIVE_TEST_TOOLS || '').trim().toLowerCase() !== 'on') {
+        return res.status(404).json({ success: false, message: 'Not found' });
+    }
+    const { streamId, state, reason, message } = req.body || {};
+    if (typeof streamId !== 'string' || !streamId || streamId.length > 100 || !TEST_STATES.has(state)) {
+        return res.status(400).json({ success: false, message: `streamId and state (${[...TEST_STATES].join(', ')}) are required.` });
+    }
+    const payload = {
+        streamId,
+        state,
+        since: Date.now(),
+        ...(typeof reason === 'string' && reason ? { reason: reason.slice(0, 64) } : {}),
+        ...(typeof message === 'string' && message ? { message: message.slice(0, 200) } : {}),
+        test: true,
+    };
+    // Loaded lazily, like the other socket callers outside the socket module.
+    const { broadcastToStream } = await import('../service/socket-live-service.js');
+    broadcastToStream(streamId, LIVE_STATE_EVENT, payload);
+    console.log(`[Live State] test message by admin ${req.adminUser?.id || 'unknown'}: ${JSON.stringify(payload)}`);
+    return res.json({ success: true, sent: payload });
+};
+
 router.get('/live/failures', authenticateAdmin, getLiveFailures);
+router.post('/live/test-state', authenticateAdmin, sendTestLiveState);
 router.post('/users/:userId/restrictions', authenticateAdmin, applyUserRestriction);
 router.get('/users/:userId/restrictions', authenticateAdmin, getUserRestrictions);
 router.delete('/users/:userId/restrictions/:restrictionId', authenticateAdmin, clearUserRestrictionById);

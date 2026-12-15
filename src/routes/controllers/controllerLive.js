@@ -59,6 +59,9 @@ import { withSheetPublicIds } from '../service/roomPublicId.js';
 import { viewerPlayback } from '../service/liveHlsMode.js';
 import { awayStreamIds } from '../service/hostAway.js';
 import { applyClientLifecycleEvents } from '../service/hostBackgroundEnd.js';
+import { liveStateForJoin } from '../service/liveState.js';
+import { getNetRules } from '../service/netRules.js';
+import { prefetchTokensService, PREFETCH_MAX_IDS } from '../service/prefetchTokens.js';
 import { livekitRoomService } from '../service/livekitPresence.js';
 import { partyService, PARTY_ROOM_TYPE, VIDEO_ROOM_TYPE } from '../../party/partyService.js';
 import { validateGiftTargets, sendGiftToTargets, classifyGiftError } from '../../party/partyGifts.js';
@@ -360,14 +363,17 @@ const joinLiveStream = async (req, res) => {
         }
 
         // Batch Step 2: Parallel execution for Token, Redis Join, Active Viewers, Host Profile & Permissions
-        const [token, _, viewerIds, host, micPermissionRequired, chatPermissionMode] = await Promise.all([
+        const [token, _, viewerIds, host, micPermissionRequired, chatPermissionMode, liveState, netRules] = await Promise.all([
             // Party: the role comes from the seats (listener / speaker / host), never from the app.
             isParty ? partyService.token(stream.streamId, req.userId) : generateStreamViewerToken(stream.streamId, req.userId),
             joinStreamService({ streamId: stream.streamId, userId: req.userId }),
             isParty ? Promise.resolve([]) : syncAndGetActiveViewerIds(stream.streamId),
             getHostProfileService({ hostUserId: stream.userId }),
             getMicPermissionService({ streamId: stream.streamId }),
-            getChatPermissionService({ streamId: stream.streamId })
+            getChatPermissionService({ streamId: stream.streamId }),
+            // LIVE-71: what the host is doing right now, and the app's network-warning rule.
+            isParty ? Promise.resolve(null) : liveStateForJoin(stream.streamId).catch(() => null),
+            getNetRules().catch(() => null)
         ]);
 
         if (!isParty && !isStealth && req.userId !== stream.userId && !viewerIds.includes(req.userId)) {
@@ -435,6 +441,8 @@ const joinLiveStream = async (req, res) => {
             host,
             micPermissionRequired,
             chatPermissionMode,
+            ...(liveState ? { liveState } : {}),
+            ...(netRules ? { netRules } : {}),
             ...(isParty ? {
                 party: await partyService.roomView(stream.streamId, req.userId).catch(() => null),
                 audienceCount: finalViewerCount,
@@ -515,7 +523,7 @@ const getLiveStreams = async (req, res) => {
             }
         }
 
-        const { streams: listed, total, page: currentPage, limit: currentLimit, totalPages } = await getLiveStreamsService({
+        const { streams: listed, total, page: currentPage, limit: currentLimit, totalPages, ranked } = await getLiveStreamsService({
             page,
             limit,
             country,
@@ -601,7 +609,8 @@ const getLiveStreams = async (req, res) => {
         });
 
         // Priority Sorting: 'celebrity host' (Priority 1) -> 'royal host' (Priority 2) -> Normal Hosts (Priority 3)
-        data.sort((a, b) => {
+        // LIVE-71: a ranked list is already in its final order (health, tag, viewers, newest).
+        if (!ranked) data.sort((a, b) => {
             const priorityA = getHostTagPriority(a.adminTags);
             const priorityB = getHostTagPriority(b.adminTags);
             if (priorityA !== priorityB) {
@@ -1816,7 +1825,7 @@ const reportClientEvents = async (req, res) => {
         } else if (r === 'duplicate') duplicates += 1;
         else rejected.push({ index: i, reason: r });
     }
-    // LIVE-67: host left / came back to the app (hostBackgroundEnd.js). Off the response path.
+    // LIVE-70: host left / came back to the app (hostBackgroundEnd.js). Off the response path.
     if (lifecycle.length) applyClientLifecycleEvents(req.userId, lifecycle).catch(() => { });
     return res.status(202).json({ success: true, accepted, duplicates, rejected });
 };
@@ -1847,6 +1856,44 @@ const getRejoinToken = async (req, res) => {
     }
 };
 
+/**
+ * LIVE-71 (B-3): GET /net-rules. The window rule for network warnings (netRules.js); also in the
+ * join response. Hosts read it here (they never call /join).
+ */
+const getNetRulesHandler = async (req, res) => {
+    try {
+        return res.json({ success: true, netRules: await getNetRules() });
+    } catch (error) {
+        return res.status(400).json({ success: false, message: clientMessage(error) });
+    }
+};
+
+/**
+ * LIVE-71 (B-6): POST /prefetch-tokens { ids: [up to 3 stream ids] }. Short-lived (10 min) viewer
+ * tokens for the lives next to the one on screen, so the app can connect to LiveKit while the
+ * user swipes. The app still calls /join for the live it opens. Lives the user can't join right
+ * now (ended, party, kicked, password) come back with token null and a reason.
+ */
+const prefetchTokens = async (req, res) => {
+    try {
+        const ids = req.body?.ids;
+        if (!Array.isArray(ids) || ids.length === 0 || ids.length > PREFETCH_MAX_IDS || !ids.every((i) => typeof i === 'string' && i.length > 0 && i.length <= 100)) {
+            return res.status(400).json({ success: false, message: `ids must be 1 to ${PREFETCH_MAX_IDS} stream ids.` });
+        }
+        const tokens = await prefetchTokensService(req.userId, ids, {
+            getStream: (id) => getLiveStreamService({ id }),
+            isKicked: (streamId, userId) => isUserKickedService({ streamId, userId }),
+            hasPassword: async (streamId) => Boolean(await getStreamPasswordService({ streamId })),
+            viewerToken: (room, userId) => generateStreamViewerToken(room, userId, { ttl: '10m' }),
+        });
+        return res.json({ success: true, tokens });
+    } catch (error) {
+        return res.status(400).json({ success: false, message: clientMessage(error) });
+    }
+};
+
+router.get('/net-rules', auth, getNetRulesHandler);
+router.post('/prefetch-tokens', auth, prefetchTokens);
 router.post('/heartbeat', auth, streamHeartbeat);
 router.post('/connect-failure', auth, reportConnectFailure);
 router.post('/client-events', auth, reportClientEvents);

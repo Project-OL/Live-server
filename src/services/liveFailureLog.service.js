@@ -138,7 +138,9 @@ const AREA_BY_KIND = {
  * are stored in Postgres only: no warn line, no Redis list / daily counts, no dedupe key, and a
  * shorter retention (LIVE_TELEMETRY_RETENTION_DAYS, default 14). LIVE_CLIENT_TELEMETRY=off drops them.
  */
-export const TELEMETRY_CODES = new Set(['VIDEO_TX', 'VIDEO_RX', 'JOIN_TIMING']);
+// LIVE-71: NET_NOTICE_SHOWN = the app showed a network / host-state message (stats: which, why,
+// and the window-rule counts), so false warnings can be measured. Also frequent, so telemetry.
+export const TELEMETRY_CODES = new Set(['VIDEO_TX', 'VIDEO_RX', 'JOIN_TIMING', 'NET_NOTICE_SHOWN']);
 export const telemetryEnabled = () =>
     String(process.env.LIVE_CLIENT_TELEMETRY || 'on').trim().toLowerCase() !== 'off';
 const telemetryRetentionDays = () => {
@@ -150,6 +152,8 @@ const telemetryRetentionDays = () => {
 const INFO_CODES = new Set([
     'LIVE_STREAM_START_BANNED', 'STREAM_NOT_FOUND', 'STREAM_NOT_LIVE', 'KICKED', 'BAD_PASSWORD',
     'CANCELLED_BY_USER', 'APP_BACKGROUNDED', 'STREAM_ENDED_BY_SERVER', 'NET_OFFLINE',
+    // LIVE-71: the host minimized / restored the live (camera moves to / from the small window).
+    'HOST_MINIMIZE', 'HOST_RESTORE',
     ...TELEMETRY_CODES,
 ]);
 
@@ -170,6 +174,9 @@ const APP_CODE_SEVERITY = {
     NET_WEAK: 'S3',
     SOCKET_DROP: 'S3',
     VIEW_STALL: 'S3',
+    // LIVE-71: viewer saw no new frame for 2 s while the host was live; host camera sent no frames.
+    VIEW_FREEZE: 'S3',
+    CAMERA_STALL: 'S2',
     NET_PATH_BLOCKED: 'S2',
     JOIN_RTC_FAIL: 'S2',
     VIEW_FALSE_HOST_GONE: 'S2',
