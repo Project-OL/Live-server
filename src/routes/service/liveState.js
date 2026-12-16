@@ -216,6 +216,25 @@ const hostOfRoom = async (room, db, now) => {
     return rec;
 };
 
+/**
+ * The host is in LiveKit: drop a left-LiveKit marker and publish the change. Called by the
+ * participant_joined webhook and by the heartbeat sweep's presence check, so a lost webhook
+ * (Live-server restarting, a failed delivery) can't leave a live "reconnecting" and hidden
+ * from the list for the marker's 10 min. Returns true when a marker was removed. Never throws.
+ */
+export const clearHostLkLeft = async (room, deps = {}) => {
+    const redis = deps.redis || redisClient;
+    try {
+        if (!room || !redis?.isOpen) return false;
+        const removed = await redis.del(lkLeftKey(room));
+        if (removed) await publishLiveState(room, deps);
+        return removed > 0;
+    } catch (err) {
+        console.warn('[Live State] clear left-LiveKit marker failed:', err.message);
+        return false;
+    }
+};
+
 /** LiveKit webhook: the host left LiveKit abnormally / rejoined. Never throws. */
 export const handleLivekitStateEvent = async (event, deps = {}) => {
     const redis = deps.redis || redisClient;
@@ -229,8 +248,7 @@ export const handleLivekitStateEvent = async (event, deps = {}) => {
         const host = await hostOfRoom(room, deps.prisma || prisma, now);
         if (!host.hostId || host.hostId !== identity || host.roomType === 'PARTY') return null;
         if (type === 'participant_joined') {
-            const removed = await redis.del(lkLeftKey(room));
-            if (removed) await publishLiveState(room, deps);
+            await clearHostLkLeft(room, { ...deps, redis });
             return 'joined';
         }
         const reason = disconnectReasonName(event.participant?.disconnectReason);

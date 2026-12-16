@@ -5,7 +5,7 @@ import {
 } from './serviceLive.js';
 import { livekitHostIsPresent } from './livekitPresence.js';
 import { hostNoVideoMaxMs, hostNoVideoKey, hostNoVideoMode, hostNoVideoMs } from './hostNoVideo.js';
-import { publishLiveState, endedPayload, liveStateMode, LIVE_STATE_EVENT } from './liveState.js';
+import { publishLiveState, endedPayload, liveStateMode, LIVE_STATE_EVENT, clearHostLkLeft } from './liveState.js';
 import { cfgMs } from '../../utils/liveCfg.js';
 import { hostBackgroundOverdueMs, hostBgMode, hostBgGraceMs, dropHostBackground } from './hostBackgroundEnd.js';
 const bgLoggedAt = new Map();
@@ -310,6 +310,8 @@ const checkStream = async (io, stream, now) => {
             // "never connected" ghost and gets the full heartbeat grace instead.
             markHostConfirmed(streamIdKey).catch(() => { });
             clearHostAbsent(streamIdKey);
+            // LIVE-71: a missed participant_joined webhook must not keep the live "reconnecting".
+            if (stream.roomType !== 'PARTY') await clearHostLkLeft(streamIdKey);
             // Party rooms are audio-only: the host never publishes video.
             const noVideoMs = stream.roomType === 'PARTY' ? null : await hostNoVideoMs(streamIdKey, hostUserId, now);
             if (noVideoMs !== null && noVideoMs >= await hostNoVideoMaxMs()) {
