@@ -2494,6 +2494,36 @@ export const formatDurationHHMMSS = (totalSeconds = 0) => {
         .join(':');
 };
 
+/**
+ * Effective seconds of a live that is still running, as endLiveStream would bill it if it
+ * ended now: wall-clock since start, minus the camera-off seconds already uncounted, minus
+ * the excess over 60 s of a camera-off spell still in progress. Read-only on Redis.
+ */
+export const runningLiveEffectiveSeconds = async (stream, now = new Date()) => {
+    const startedAt = stream.startedAt || stream.createdAt;
+    if (!startedAt) return 0;
+    const gross = Math.max(0, Math.floor((now.getTime() - new Date(startedAt).getTime()) / 1000));
+
+    let uncounted = 0;
+    if (redisClient.isOpen) {
+        try {
+            const streamIdKey = stream.streamId || stream.id;
+            const [uncountedStr, cameraOffAtStr] = await Promise.all([
+                redisClient.get(`stream:uncounted_seconds:${streamIdKey}`),
+                redisClient.get(`stream:camera_off_at:${streamIdKey}`)
+            ]);
+            uncounted = parseInt(uncountedStr, 10) || 0;
+            if (cameraOffAtStr) {
+                const offSec = Math.floor((now.getTime() - Number(cameraOffAtStr)) / 1000);
+                if (offSec > 60) uncounted += offSec - 60;
+            }
+        } catch (e) {
+            console.error("[host-stats] running live uncounted read failed:", e.message);
+        }
+    }
+    return Math.max(0, gross - uncounted);
+};
+
 export const getHostStatsService = async ({ hostUserId, period = "today" }) => {
     const hostUser = await prisma.user.findUnique({
         where: { id: hostUserId },
@@ -2505,7 +2535,22 @@ export const getHostStatsService = async ({ hostUserId, period = "today" }) => {
     }
 
     const hostPublicId = hostUser.publicId ? String(hostUser.publicId) : hostUser.id;
-    const ranges = calculate1130DateRanges();
+    const now = new Date();
+    const ranges = calculate1130DateRanges(now);
+
+    // The host's live that is still running, if any. Ended lives are attributed to the period
+    // their endedAt falls in; a running one "ends" now, so it belongs to every current period.
+    const runningLive = await prisma.liveStream.findFirst({
+        where: {
+            userId: hostUserId,
+            roomType: VIDEO_ROOM_TYPE,
+            isLive: true,
+            endedAt: null
+        },
+        orderBy: { startedAt: 'desc' },
+        select: { id: true, streamId: true, startedAt: true, createdAt: true }
+    });
+    const runningLiveSeconds = runningLive ? await runningLiveEffectiveSeconds(runningLive, now) : 0;
 
     const getMetricsForRange = async (startDate, endDate) => {
         const streams = await prisma.liveStream.findMany({
@@ -2539,6 +2584,10 @@ export const getHostStatsService = async ({ hostUserId, period = "today" }) => {
                 WHERE id = ANY(${streamIds}::uuid[])
             `;
             liveHoursSeconds = Number(sumRes?.[0]?.total || 0);
+        }
+
+        if (runningLive && now >= startDate && now < endDate) {
+            liveHoursSeconds += runningLiveSeconds;
         }
 
         const pointsRes = await prisma.$queryRaw`
@@ -2583,6 +2632,39 @@ export const getHostStatsService = async ({ hostUserId, period = "today" }) => {
             pkWon: 0,
             endedAt: null
         };
+
+        // While the host is live, "last live" is the current one, counted up to now
+        // (endedAt stays null so the client can tell it is still running).
+        if (runningLive) {
+            const streamStart = runningLive.startedAt || runningLive.createdAt;
+            const [livePointsRes, liveFollowers] = await Promise.all([
+                prisma.$queryRaw`
+                    SELECT COALESCE(SUM(ple.amount), 0)::BIGINT AS total_points
+                    FROM point_ledger_entries ple
+                    INNER JOIN wallets w ON w.id = ple.wallet_id
+                    WHERE w.user_id = ${hostUserId}::uuid
+                      AND w.currency_type = 'POINT'
+                      AND ple.direction = 'CREDIT'
+                      AND ple.created_at >= ${streamStart}
+                      AND ple.created_at <= ${now}
+                `,
+                prisma.userFollow.count({
+                    where: {
+                        followingId: hostUserId,
+                        createdAt: { gte: streamStart, lte: now }
+                    }
+                })
+            ]);
+            return {
+                streamId: runningLive.streamId || runningLive.id,
+                liveHoursSeconds: runningLiveSeconds,
+                liveHoursFormatted: formatDurationHHMMSS(runningLiveSeconds),
+                wonPoints: livePointsRes && livePointsRes[0] ? String(livePointsRes[0].total_points) : "0",
+                newFollowers: liveFollowers,
+                pkWon: 0,
+                endedAt: null
+            };
+        }
 
         const mostRecentEndedStream = await prisma.liveStream.findFirst({
             where: {
