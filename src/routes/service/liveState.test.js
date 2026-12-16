@@ -5,7 +5,7 @@ process.env.IS_TEST = process.env.IS_TEST || '1';
 const {
     stateFromFacts, publishLiveState, currentLiveState, handleHostSwitching, handleHostNet,
     handleLivekitStateEvent, endedPayload, switchingKey, hostNetKey, lkLeftKey, lastStateKey,
-    _resetRoomHosts,
+    _resetRoomHosts, clearHostLkLeft,
 } = await import('./liveState.js');
 const { hostBgKey } = await import('./hostBackgroundEnd.js');
 const { _resetCfgCache } = await import('../../utils/liveCfg.js');
@@ -143,6 +143,19 @@ test('LiveKit webhook: host abnormal leave is stored, rejoin clears and publishe
     assert.equal(await handleLivekitStateEvent(ev('participant_joined', HOST), { ...d, now: T0 + 6000 }), 'joined');
     assert.equal(redis.m.has(lkLeftKey(S)), false);
     assert.equal(sent.at(-1)[2].state, 'live');
+});
+
+test('a missed rejoin webhook: the presence check clears the marker and publishes live', async () => {
+    const { redis, sent, deps } = setup(T0 + 4000);
+    await redis.set(lkLeftKey(S), JSON.stringify({ at: T0, reason: 'SIGNAL_CLOSE' }));
+    assert.equal(await publishLiveState(S, deps), 'reconnecting');
+    assert.equal(await clearHostLkLeft(S, deps), true);
+    assert.equal(redis.m.has(lkLeftKey(S)), false);
+    assert.equal(sent.at(-1)[2].state, 'live');
+    const before = sent.length;
+    assert.equal(await clearHostLkLeft(S, deps), false, 'no marker: nothing removed');
+    assert.equal(sent.length, before, 'and nothing sent');
+    assert.equal(await clearHostLkLeft(S, { ...deps, redis: { isOpen: false } }), false);
 });
 
 test('ended payload carries reason and message', () => {
